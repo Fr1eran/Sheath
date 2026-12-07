@@ -1,0 +1,21 @@
+# .NET / Visual Studio / Rider
+bin/
+obj/
+out/
+publish/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.vs/
+.idea/
+
+# NativeAOT & debug symbols
+*.dbg
+*.pdb
+*.dSYM/
+
+# OS & editor
+.DS_Store
+Thumbs.db
+*~
