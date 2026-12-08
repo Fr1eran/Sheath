@@ -2,4 +2,10 @@
   <Folder Name="/src/">
     <Project Path="src/Sheath/Sheath.csproj" />
   </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Sheath.Tests/Sheath.Tests.csproj" />
+  </Folder>
+  <Folder Name="/解决方案项/">
+    <File Path="global.json" />
+  </Folder>
 </Solution>

@@ -1,5 +1,4 @@
 <Project Sdk="Microsoft.NET.Sdk">
-
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <AssemblyName>sheath</AssemblyName>
@@ -26,8 +25,7 @@
 
   <ItemGroup>
     <PackageReference Include="System.CommandLine" Version="3.0.0" />
-    <!-- 仅使用 Spectre.Console 核心渲染库；严禁引入基于反射的 Spectre.Console.Cli -->
-    <PackageReference Include="Spectre.Console" Version="0.49.1" />
+    <PackageReference Include="Spectre.Console" Version="0.57.2" />
+    <InternalsVisibleTo Include="Sheath.Tests" />
   </ItemGroup>
-
 </Project>

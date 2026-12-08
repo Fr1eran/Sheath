@@ -35,18 +35,18 @@
    - 全量 NativeAOT：`PublishAot=true`、`TrimMode=full`、`EnableAotAnalyzer=true`、`EnableTrimAnalyzer=true`、`TreatWarningsAsErrors=true`、`InvariantGlobalization=true`。
 2. **依赖白名单与黑名单**：
    - CLI 解析：`System.CommandLine` `3.0.0`（通过遍历 `RootCommand` 树生成静态补全脚本，不使用 `dotnet-suggest`）。
-   - 终端渲染：仅使用 `Spectre.Console` 核心渲染库；在 `--json` 或非 TTY 重定向场景下必须旁路富文本渲染。
+   - 终端渲染：仅使用 `Spectre.Console` 核心渲染库；在非 TTY 重定向场景下自动旁路富文本渲染。
    - **严格禁用**：`Spectre.Console.Cli`、`Microsoft.Extensions.Hosting`、`System.ServiceProcess.ServiceController`（会引入反射、体积膨胀或 `EventLog` 依赖）。
-3. **配置绝对零侵入（Zero-Intrusion）**：
-   - 绝不生成、改写、合并或格式化用户的 `sing-box` JSON/JSONC 文件。
-   - 用户配置旁路审计仅允许使用 `Utf8JsonReader`（只读、零分配）；配置合法性最终裁决权完全交由外部 `sing-box check`。
+3. **配置边界（手写零侵入 + 托管受控隔离）**：
+   - **用户手写配置（`-c / -C`）**：绝不生成、改写、合并或格式化用户的 `sing-box` JSON/JSONC 文件；旁路审计仅允许使用 `Utf8JsonReader`（只读、零分配），作为外部 `sing-box check` 的补充检查。
+   - **托管配置（`sheath profile`）**：配置缓存、订阅导入与模板覆写合并产物一律写入 `sheath` 专属托管目录，使用 `JsonNode` + `Utf8JsonWriter`（零反射 AOT 安全路径）生成，并做安全清洗（如禁默认 `0.0.0.0` `external_controller` 与路径逃逸拦截）；配置合法性最终裁决权完全交由外部 `sing-box check`。
 4. **序列化与原生互操作**：
-   - 内部清单、状态报文与 `--json` 输出 DTO 一律使用 `System.Text.Json` 源生成器（`[JsonSerializable]`），并启用 `.NET 10` `AllowDuplicateProperties = false`（或 `JsonSerializerOptions.Strict`）。
+   - 内部清单与状态报文一律使用 `System.Text.Json` 源生成器（`[JsonSerializable]`），并启用 `.NET 10` `AllowDuplicateProperties = false`（或 `JsonSerializerOptions.Strict`）。
    - 平台原生调用（Win32 SCM / Job Object / Console Control / 命名管道 / Linux libc）一律手写 `[LibraryImport]` + `[assembly: DisableRuntimeMarshalling]` + `SafeHandle`。
 5. **安全红线**：
    - 零本地 HTTP/TCP 监听端口（防 DNS Rebinding）。
-   - 零接受外部动态 `bin_path` 或任意参数的提权 IPC 接口；服务注册时锁定内核路径与 SHA-256 指纹。
-   - Linux（Fedora 优先）：支持 `--scope system`（`User=sing-box` + 最小 Capabilities + 单单元四动词 Polkit 规则）与 `--scope user`（`systemd --user` + `sing-box 1.14+` `tun.netns`）；`install/uninstall/enable/disable` 强制显式 `sudo`。
+   - 零接受外部动态 `bin_path` 或任意参数的提权 IPC 接口；采用“用户态自由演进 + 系统服务显式 `service re-pin` 锁定副本”模型：系统服务注册/更新时由管理员将已校验内核（及 Windows 托管宿主）复制并锁定 SHA-256 至系统受保护目录。
+   - Linux（Fedora 优先）：支持 `--scope system`（`User=sing-box` + 最小 Capabilities + 单单元四动词 Polkit 规则）与 `--scope user`（`systemd --user` + `sing-box 1.14+` `tun.netns`）；`install/uninstall/re-pin/enable/disable` 强制显式 `sudo`。
    - Windows：单二进制 `_service --manifest <path>` 托管，Session 0 独立控制台 + `CREATE_NEW_PROCESS_GROUP` + Job Object + `CTRL_BREAK_EVENT` 优雅退出；状态管道强制 `PipeOptions.FirstPipeInstance` 与最小 DACL（严禁 `WorldSid`）。
 
 ---
