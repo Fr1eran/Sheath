@@ -1,0 +1,16 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = false
+trim_trailing_whitespace = true
+
+[*.{cs,csproj,slnx,json,md,yml,yaml}]
+indent_style = space
+
+[*.{cs,csproj,slnx,json}]
+indent_size = 4
+
+[*.{bat,cmd}]
+end_of_line = crlf

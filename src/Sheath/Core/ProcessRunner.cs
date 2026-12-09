@@ -1,65 +1,66 @@
 using System.Diagnostics;
 
-namespace Sheath.Core
+namespace Sheath.Core;
+
+internal sealed class ProcessRunner : IProcessRunner
 {
-    internal sealed class ProcessRunner : IProcessRunner
+    public async Task<ProcessResult> RunAsync(
+        string programName,
+        IReadOnlyList<string> arguments,
+        string? workingDirectory = null,
+        CancellationToken ct = default
+    )
     {
-        public async Task<ProcessResult> RunAsync(
-            string programName,
-            IReadOnlyList<string> arguments,
-            string? workingDirectory = null,
-            CancellationToken ct = default
-        )
+        var startInfo = new ProcessStartInfo
         {
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = programName,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true,
-            };
+            FileName = programName,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
 
-            if (!string.IsNullOrWhiteSpace(workingDirectory))
-            {
-                startInfo.WorkingDirectory = workingDirectory;
-            }
+        if (!string.IsNullOrWhiteSpace(workingDirectory))
+        {
+            startInfo.WorkingDirectory = workingDirectory;
+        }
 
-            foreach (var arg in arguments)
-            {
-                startInfo.ArgumentList.Add(arg);
-            }
+        foreach (var arg in arguments)
+        {
+            startInfo.ArgumentList.Add(arg);
+        }
 
-            using var process = new Process { StartInfo = startInfo };
-            if (!process.Start())
-            {
-                throw new InvalidOperationException($"无法启动外部进程：{programName}");
-            }
+        using var process = new Process();
+        process.StartInfo = startInfo;
+        if (!process.Start())
+        {
+            throw new InvalidOperationException($"Cannot execute outer program: {programName}");
+        }
 
-            Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(ct);
-            Task<string> stderrTask = process.StandardError.ReadToEndAsync(ct);
+        Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(ct);
+        Task<string> stderrTask = process.StandardError.ReadToEndAsync(ct);
 
-            try
+        try
+        {
+            await process.WaitForExitAsync(ct);
+            string[] outputs = await Task.WhenAll(stdoutTask, stderrTask);
+            return new ProcessResult(process.ExitCode, outputs[0], outputs[1]);
+        }
+        catch (OperationCanceledException)
+        {
+            if (!process.HasExited)
             {
-                await process.WaitForExitAsync(ct);
-                string[] outputs = await Task.WhenAll(stdoutTask, stderrTask);
-                return new ProcessResult(process.ExitCode, outputs[0], outputs[1]);
-            }
-            catch (OperationCanceledException)
-            {
-                if (!process.HasExited)
+                try
                 {
-                    try
-                    {
-                        process.Kill(true);
-                    }
-                    catch (InvalidOperationException)
-                    {
-                        // Process has terminated before Kill method be called
-                    }
+                    process.Kill(true);
                 }
-                throw;
+                catch (InvalidOperationException)
+                {
+                    // Process has terminated before Kill method be called
+                }
             }
+
+            throw;
         }
     }
 }

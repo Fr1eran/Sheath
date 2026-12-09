@@ -13,13 +13,13 @@ internal static class Program
 
     internal static RootCommand BuildRootCommand()
     {
-        var rootCommand = new RootCommand("shealth - 跨平台 sing-box 内核和服务管理工具");
+        var rootCommand =
+            new RootCommand("shealth - A cross-platform tool for managing the sing-box kernel and services");
 
-        rootCommand.SetAction(
-            (_, _) =>
+        rootCommand.SetAction((_, _) =>
             {
                 var output = new CliOutput();
-                output.WriteInfo("使用 --help 查看可用命令");
+                output.WriteInfo("using --help to view available commands");
                 return Task.FromResult(ExitCodes.Success);
             }
         );
