@@ -58,6 +58,24 @@ internal sealed class SheathPaths
     public string GetProfilesDir(string coreId = DefaultCoreId) =>
         Path.Combine(ConfigRoot, "profiles", coreId);
 
+    public string GetProfilesManifestPath(string coreId = DefaultCoreId) =>
+        Path.Combine(GetProfilesDir(coreId), "profiles.json");
+
+    public string GetProfileFilePath(string fileName, string coreId = DefaultCoreId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
+        if (
+            fileName.IndexOfAny(['/', '\\']) >= 0
+            || fileName is "." or ".."
+            || Path.GetFileName(fileName) != fileName
+        )
+        {
+            throw new ArgumentException($"Invalid profile file name '{fileName}'.", nameof(fileName));
+        }
+
+        return Path.Combine(GetProfilesDir(coreId), fileName);
+    }
+
     public string GetChannelDir(CoreChannel channel, string coreId = DefaultCoreId) =>
         Path.Combine(GetCoreDir(coreId), GetChannelFolderName(channel));
 

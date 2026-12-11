@@ -75,6 +75,27 @@ internal sealed record GitHubReleaseDto(
     IReadOnlyList<GitHubAssetDto> Assets
 );
 
+internal sealed record ProfileRemoteMetadataDto(
+    string Url,
+    DateTimeOffset UpdatedAtUtc
+);
+
+internal sealed record ProfileEntryDto(
+    string FileName,
+    ProfileRemoteMetadataDto? Remote = null
+);
+
+internal sealed class ProfilesManifestDto
+{
+    public int SchemaVersion { get; set; } = SheathJsonContext.SupportedSchemaVersion;
+
+    public string? ActiveProfile { get; set; }
+
+    [JsonObjectCreationHandling(JsonObjectCreationHandling.Populate)]
+    public Dictionary<string, ProfileEntryDto> Profiles { get; }
+        = new(StringComparer.OrdinalIgnoreCase);
+}
+
 [JsonSourceGenerationOptions(
     AllowDuplicateProperties = false,
     PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower,
@@ -88,6 +109,7 @@ internal sealed record GitHubReleaseDto(
 [JsonSerializable(typeof(CoreManifestDto))]
 [JsonSerializable(typeof(GitHubReleaseDto))]
 [JsonSerializable(typeof(GitHubReleaseDto[]))]
+[JsonSerializable(typeof(ProfilesManifestDto))]
 internal sealed partial class SheathJsonContext : JsonSerializerContext
 {
     internal const int SupportedSchemaVersion = 1;

@@ -334,7 +334,7 @@ internal sealed class CoreStore(SheathPaths paths, string coreId = SheathPaths.D
             ManifestPath,
             manifest,
             SheathJsonContext.Default.CoreManifestDto,
-            ct
+            ct: ct
         );
 
     private List<string> RemoveEntries(

@@ -229,7 +229,7 @@ internal sealed class GitHubReleaseClient(HttpClient httpClient, string? githubT
                             $"SHA-256 check failed! expected: {expectedSha256}, actual: {actualSha256}");
                     }
                 },
-                ct);
+                ct: ct);
         }
         finally
         {

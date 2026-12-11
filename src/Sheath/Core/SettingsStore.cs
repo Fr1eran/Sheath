@@ -62,7 +62,7 @@ internal sealed class SettingsStore(SheathPaths paths)
                 paths.SettingsFilePath,
                 settings,
                 SheathJsonContext.Default.SheathSettingsDto,
-                ct);
+                ct: ct);
         }
 
         return settings;
@@ -91,7 +91,7 @@ internal sealed class SettingsStore(SheathPaths paths)
             paths.SettingsFilePath,
             settings,
             SheathJsonContext.Default.SheathSettingsDto,
-            ct);
+            ct: ct);
     }
 
     public static string? ResolveEffectiveMirrorUrl(
