@@ -2,14 +2,56 @@
 
 ## 1. 技术栈基线（已针对 2026-12 生态核查校准）
 
-| 层级 | 选型 | 关键约束与说明 |
-| :--- | :--- | :--- |
-| **运行时与编译** | `.NET 10 LTS` (`net10.0`, C# 14) + **NativeAOT** | 开启 `PublishAot=true`、`TrimMode=full`、`InvariantGlobalization=true`（无 `libicu` 依赖）、`TreatWarningsAsErrors=true` |
-| **CLI 解析层** | `System.CommandLine` `3.0.0` | 2026-11 稳定版，原生兼容 AOT/裁剪；禁止全局 `--bin` 绕过内核发现 |
-| **终端渲染层** | `Spectre.Console`（仅核心渲染） | **严禁引入 `Spectre.Console.Cli`** 与 `WriteException()`；严禁 `Live`/`Progress` 与 `SelectionPrompt` 嵌套；非 TTY 下自动旁路富文本 |
-| **配置与序列化** | `Utf8JsonReader` + `JsonNode` + STJ 源生成 | 手写 `-c/-C` 仅用 `Utf8JsonReader` 只读审计；托管合并用 `JsonNode` + `Utf8JsonWriter`；内部清单用 `[JsonSerializable]` + `AllowDuplicateProperties = false` |
-| **原生互操作** | 手写 `[LibraryImport]` + `SafeHandle` | 配合 `[assembly: DisableRuntimeMarshalling]`，零外部生成任务风险，体积最小 |
-| **显式禁用依赖** | — | 禁用 `Microsoft.Extensions.Hosting`、`System.ServiceProcess.ServiceController`（会拖入 `EventLog`）、`Spectre.Console.Cli` |
+| 层级             | 选型                                                                                 | 关键约束与说明                                                                                                                                                                                                                                       |
+|:-----------------|:-------------------------------------------------------------------------------------|:-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| **运行时与编译** | `.NET 10 LTS` (`net10.0`, C# 14) + **NativeAOT**                                     | 开启 `PublishAot=true`、`TrimMode=full`、`EnableAotAnalyzer=true`、`EnableTrimAnalyzer=true`、`InvariantGlobalization=true`（无 `libicu` 依赖）、`TreatWarningsAsErrors=true`、`AllowUnsafeBlocks=true` 与 `[assembly: DisableRuntimeMarshalling]`   |
+| **CLI 解析层**   | `System.CommandLine` `3.0.1`                                                         | 原生兼容 AOT/裁剪；提供全局 `-y/--yes`；禁止全局 `--bin` 绕过内核发现；静态补全脚本留待 M5 之后扩展（不使用 `dotnet-suggest`）                                                                                                                       |
+| **终端渲染层**   | `Spectre.Console`（仅核心渲染）                                                      | **严禁引入 `Spectre.Console.Cli`**、`AnsiConsole.WriteException()` 与静态 `AnsiConsole.*` 全局调用；所有输出经 `CliOutput` 封装；`CanPrompt => IsInteractive && !Console.IsInputRedirected`；严禁跨阶段嵌套组件                                      |
+| **配置与序列化** | `Utf8JsonReader` + `JsonNode` + STJ 源生成                                           | 手写 `-c/-C` 仅用 `Utf8JsonReader` 只读审计；托管合并用 `JsonNode` + `Utf8JsonWriter`；内部清单用 `[JsonSerializable]` + `AllowDuplicateProperties = false`                                                                                          |
+| **原生互操作**   | **BCL 优先** + Linux `[LibraryImport]` + **M5 按需引入 `Microsoft.Windows.CsWin32`** | M1–M4 先行交付 Linux 全链路（仅用 .NET 10 原生 BCL 与按需手写 Linux `[LibraryImport]`）；M5 接入 Windows 时再引入 `CsWin32`（`<CsWin32RunAsBuildTask>true</CsWin32RunAsBuildTask>` + `NativeMethods.json` `"allowMarshaling": false`）+ `SafeHandle` |
+| **测试框架**     | `xunit.v3` + `Microsoft.Testing.Platform`                                            | `tests/Sheath.Tests` 通过 `global.json` 启用 MTP 运行器                                                                                                                                                                                              |
+| **显式禁用依赖** | —                                                                                    | 禁用 `Microsoft.Extensions.Hosting`、`System.ServiceProcess.ServiceController`（会拖入 `EventLog`）、`Spectre.Console.Cli`、`Mono.Posix`（破坏 NativeAOT）                                                                                           |
+
+### 1.1 原生互操作与 BCL 边界表
+
+| 里程碑   | 能力触点                                                                  | 实现机制                                                                                      | 边界与说明                                                                                                                                                                                                                                                                                                                                                 |
+|:---------|:--------------------------------------------------------------------------|:----------------------------------------------------------------------------------------------|:-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| **M1-A** | Linux 目录符号链接与 `+x` 权限                                            | **纯 .NET BCL**                                                                               | `Directory.CreateSymbolicLink` + `File.SetUnixFileMode`（`UnixFileMode`）；保留现有纯 BCL 跨平台逻辑，新增目录链接的 Windows 分支暂抛 `PlatformNotSupportedException` 占位                                                                                                                                                                                 |
+| **M1-B** | 前台进程信号透传（`sheath run`）                                          | **纯 .NET BCL**                                                                               | Linux 使用 `PosixSignalRegistration.Create`（Windows 预留 `Console.CancelKeyPress`）                                                                                                                                                                                                                                                                       |
+| **M2**   | 订阅抓取、离线解析、模板合并与审计                                        | **纯 .NET BCL**                                                                               | `HttpClient`、`JsonNode`、`Utf8JsonWriter`、`Utf8JsonReader`、`ProcessRunner`，零互操作                                                                                                                                                                                                                                                                    |
+| **M3**   | Linux 权限与 UID 检测                                                     | **BCL 优先**，按需 `[LibraryImport("libc")]`                                                  | 首选 `Environment.IsPrivilegedProcess`（`geteuid() == 0`）；仅在 `SUDO_UID`/CLI 探测不足时补充手写 `[LibraryImport("libc")]`                                                                                                                                                                                                                               |
+| **M3**   | `systemd` / `sysusers` / Polkit / SELinux / `journalctl`                  | **`ProcessRunner` + BCL 文件 API**                                                            | 调用 `systemctl`、`systemd-sysusers`、`loginctl`、`journalctl`、`getenforce`/`restorecon` 并原子写入 Polkit `.rules`；不直接 P/Invoke `libsystemd.so` / `libselinux.so`                                                                                                                                                                                    |
+| **M4**   | Linux 自更新与卸载                                                        | **纯 .NET BCL**                                                                               | `Environment.ProcessPath`、原子替换与复用 M3 服务清理路径                                                                                                                                                                                                                                                                                                  |
+| **M5**   | Windows NTFS 目录联接（`current` -> `versions/<ver>`）                    | **`CsWin32`** + `SafeFileHandle`                                                              | `Directory.CreateSymbolicLink` 在 Windows 需要管理员或开发者模式；Junction（`CreateFileW` + `DeviceIoControl` / `FSCTL_SET_REPARSE_POINT`）支持非特权创建，读取由 BCL `DirectoryInfo.LinkTarget` / `ResolveLinkTarget()` 承担                                                                                                                              |
+| **M5**   | Win32 SCM 托管循环与服务控制（`_service` / `service` / `start` / `stop`） | **`CsWin32`** + `SafeScHandle`                                                                | 配合 `[UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]` 实现 `ServiceMain` 与 `HandlerEx`（覆盖 `StartServiceCtrlDispatcherW`、`RegisterServiceCtrlHandlerExW`、`SetServiceStatus`、`OpenSCManagerW`、`CreateServiceW`、`OpenServiceW`、`StartServiceW`、`ControlService`、`QueryServiceStatusEx`、`ChangeServiceConfig2W`、`DeleteService`） |
+| **M5**   | 子进程独立进程组（`CREATE_NEW_PROCESS_GROUP`）                            | **纯 .NET 10 BCL**                                                                            | 直接使用 .NET 10 新增的 `ProcessStartInfo.CreateNewProcessGroup = true`（`[SupportedOSPlatform("windows")]`）                                                                                                                                                                                                                                              |
+| **M5**   | Session 0 私有控制台与 `CTRL_BREAK_EVENT`                                 | **`CsWin32`**                                                                                 | `AllocConsole`、`FreeConsole`、`SetConsoleCtrlHandler`（`[UnmanagedCallersOnly]`）、`GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, (uint)process.Id)`                                                                                                                                                                                                         |
+| **M5**   | Job Object 进程树托管（`KILL_ON_JOB_CLOSE`）                              | **`CsWin32`** + `SafeJobHandle` + **BCL `process.SafeHandle`**                                | `CreateJobObjectW`、`SetInformationJobObject`、`AssignProcessToJobObject(SafeJobHandle, SafeProcessHandle)`（直接传入 `process.SafeHandle`）、`TerminateJobObject`、`CloseHandle`；自定义 `SafeHandle` 需保留公开无参构造函数                                                                                                                              |
+| **M5**   | 只读状态命名管道与严格 DACL（禁 `WorldSid`）                              | **BCL `NamedPipeServerStreamAcl.Create`（需 Windows AOT CI 验证）** + **`CsWin32` SDDL 回退** | `OperatingSystem.IsWindows()` 守卫并在 `windows-2025` 验证 `TrimMode=full` 无 `IL2026`/`IL3050` 告警；若触发裁剪告警则回退至 `CsWin32`（`ConvertStringSecurityDescriptorToSecurityDescriptorW` + `CreateNamedPipeW` `FILE_FLAG_FIRST_PIPE_INSTANCE` -> `SafePipeHandle`）                                                                                  |
+| **M5**   | Windows 11 24H2+ 原生 `sudo` 与提权检测                                   | **纯 .NET BCL**                                                                               | `Environment.IsPrivilegedProcess`、`OperatingSystem.IsWindowsVersionAtLeast(10, 0, 26100)`、`Microsoft.Win32.Registry` 与 `sudo.exe` 探测                                                                                                                                                                                                                  |
+| **M5**   | Windows `doctor` / `recover` / 自更新锁替换                               | **BCL + `CsWin32` SCM**                                                                       | `NetworkInterface.GetAllNetworkInterfaces()`、`File.Exists`（`wintun.dll`）、`ProcessRunner`（`netsh`/`route`）与 Windows 可执行文件重命名自更新                                                                                                                                                                                                           |
+
+### 1.2 Spectre.Console 组件使用矩阵与非嵌套约束
+
+所有渲染统一封装在 `CliOutput`（分别持有 stdout/stderr 的 `IAnsiConsole` 实例），并通过
+`CanPrompt => IsInteractive && !Console.IsInputRedirected` 守卫交互能力。Spectre.Console 的实时/交互组件非线程安全且禁止嵌套，每个命令
+**必须严格按 5 阶段顺序执行**：
+
+1. **输入消歧**（`SelectionPrompt`）— 完全结束后进入下一阶段；
+2. **不确定等待**（`Status` 微调器：API 拉取 / 预检 / 服务就绪探测）— 完全结束后进入下一阶段；
+3. **确定性传输**（`Progress` 进度条：下载 / 校验 / 解压）— 完全结束后进入下一阶段；
+4. **后置确认与决策**（`ConfirmationPrompt` / 后置 `SelectionPrompt`：如破坏性操作确认、`core upgrade` 传输后询问立即应用或延迟生效）—
+   完全结束后进入下一阶段；
+5. **静态输出**（`Panel` / `Tree` / `Table` / `WriteSuccess` / `WriteWarning`）。
+
+| 组件                     | 适用命令与场景                                                                                                                                                                                   | 非 TTY / 重定向降级行为                                                                                                                                  |
+|:-------------------------|:-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|:---------------------------------------------------------------------------------------------------------------------------------------------------------|
+| **`Progress`**           | `core install`、`core upgrade`、`self update`（存在 `Content-Length` 时的下载与解压）                                                                                                            | 降级为纯文本阶段日志行（`Downloading...`、`Verifying SHA-256...`、`Extracting...`）                                                                      |
+| **`Status`**             | `core` API 查询、`profile add/update` 拉取与预检、`check`、`start/stop/restart/reload` 就绪等待（非 `--no-wait`）、`doctor` 探测                                                                 | 降级为单行静态文本提示（无 ANSI 光标控制序列）                                                                                                           |
+| **`Table`**              | `core list`、`profile list`、`profile diff` 摘要、`doctor` 报告、`recover --dry-run` 预览                                                                                                        | 使用 `TableBorder.Simple` 或纯文本对齐列（当 `!Capabilities.Ansi` 时不输出颜色转义码）                                                                   |
+| **`Panel` / `Tree`**     | `status`（摘要 `Panel`；`--verbose` 展示核心 -> 渠道 -> 服务锁定 -> 配置的 `Tree`）、`check` / `core verify` 多条告警汇总 `Panel`                                                                | 降级为缩进式 `key: value` 纯文本行                                                                                                                       |
+| **`SelectionPrompt`**    | 缺省参数消歧：`run`/`check`（多缓存且无激活配置）、`core use`（未指定版本）、`core upgrade`（立即应用 vs 延迟生效）、`profile use/remove`（未指定名称）、服务操作（同时存在 `system` 与 `user`） | **严禁调用**；`!CanPrompt` 时快速失败返回退出码 `2` 并提示明确 CLI 参数（`core upgrade` 非 TTY 时默认尝试立即应用，文件锁定则自动回退 `PendingVersion`） |
+| **`ConfirmationPrompt`** | 破坏性/状态变更操作：`core cleanup`、`profile remove`、`recover`（非 `--dry-run`）、`service remove`、`self uninstall`                                                                           | 若指定 `-y/--yes` 则直接执行；否则 `!CanPrompt` 时安全中止并返回退出码 `2`（提示传 `--yes`）                                                             |
 
 ---
 
@@ -17,78 +59,278 @@
 
 ```text
 Sheath/
+├── global.json                 # 启用 Microsoft.Testing.Platform 测试运行器
 ├── src/Sheath/
-│   ├── Cli/             # System.CommandLine 命令树、退出码、Spectre 输出适配
-│   ├── Core/            # sing-box 下载/升级/回退、版本/Tags 解析、Utf8JsonReader 旁路审计、profile 缓存与合并
-│   ├── Orchestration/   # 外部预检编排、安全重载状态机、异步就绪探针、有界日志环形缓冲
+│   ├── Sheath.csproj           # NativeAOT、TrimMode=full、TreatWarningsAsErrors（M5 引入 CsWin32RunAsBuildTask=true）
+│   ├── NativeMethods.txt       # (M5 引入) CsWin32 按需生成的 Windows Win32 API 白名单
+│   ├── NativeMethods.json      # (M5 引入) { "allowMarshaling": false }，兼容 DisableRuntimeMarshalling
+│   ├── Program.cs              # [assembly: DisableRuntimeMarshalling]、System.CommandLine 根命令装配
+│   ├── Cli/                    # 命令定义、全局标志 (-y/--yes)、退出码契约、CliOutput 5 阶段适配
+│   ├── Core/                   # sing-box 双渠道版本库（stable/unstable）、目录链接切换、下载/校验/裁剪/回退、Tags 解析、Utf8JsonReader 审计、profile 缓存与合并
+│   ├── Orchestration/          # 5 级配置解析、外部预检编排、安全重载状态机、异步就绪探针、有界日志环形缓冲
 │   ├── Platform/
-│   │   ├── Linux/       # systemd (system/user) 模板、sysusers.d 检测、Polkit 规则、journalctl 封装
-│   │   └── Windows/     # [LibraryImport] SCM 循环、Job Object、CTRL_BREAK_EVENT、只读 ACL 命名管道
-│   └── Diagnostics/     # doctor 综合体检引擎、recover 残留预览与受控清理
-└── tests/Sheath.Tests/
+│   │   ├── Linux/              # systemd (system/user) 模板、sysusers.d 检测、Polkit 规则、journalctl 封装、按需 [LibraryImport("libc")]
+│   │   └── Windows/            # (M5 引入) CsWin32 互操作封装（NTFS Junction、SCM、Job Object、Session 0 控制台、管道 ACL）+ BCL 平台桥接
+│   └── Diagnostics/            # doctor 综合体检引擎（含服务锁定 SHA-256 漂移检测）、recover 残留预览与受控清理
+└── tests/Sheath.Tests/         # xunit.v3 单元测试与 AOT/行为契约验证
 ```
 
 ---
 
-## 3. CLI 命令契约与退出码
+## 3. CLI 命令契约、工作流与退出码
 
-- **退出码契约**：`0` 成功、`1` 通用/网络错误、`2` 参数错误、`3` 配置预检/校验失败、`4` 权限不足、`5` 服务未安装或未运行、`6` 启动或停止超时。
-- **核心子命令**：
-  - `sheath core <install|upgrade|list|use|verify|downgrade>`：从 GitHub Releases 下载与校验（`assets[].digest` / 正文 SHA-256）、流式解压、代理/镜像支持；`upgrade` 支持提示“立即替换”或“下次重启自动生效”，备份旧版供 `downgrade` 回退。
-  - `sheath profile <add|list|use|remove|show|update|diff>`：本地配置复制缓存（Windows: `%APPDATA%/sheath/profiles`，Linux: `~/.config/sheath/profiles`）；M2 起支持原生 JSON 订阅、Base64/URI 离线解析与 JSON 模板覆写合并（不提供内置 `edit` 命令）。
-  - `sheath check [-c | -C] [-D] [-p | --profile <name>] [--as-service]`：以调用外部 `sing-box check` 为核心（失败返回 `3`），附加 `Utf8JsonReader` 轻量旁路审计（如 `-C` 目录 `.jsonc` 提醒、1.14+ 废弃字段与服务权限上下文检查）。
-  - `sheath run [-c | -C] [-D] [-p | --profile <name>] [--check]`：默认直接派生前台 `sing-box run` 并透传信号与 stdout/stderr（仅 `--check` 时先预检）；未显式指定配置时，单缓存自动加载、多缓存 TTY 下交互选择。
-  - `sheath service <install|uninstall|re-pin> [--scope system|user]`：系统服务注册与管理；`install` / `re-pin` 由管理员将已校验内核（及 Windows 托管宿主）复制并锁定 SHA-256 至系统受保护目录。
-  - `sheath start / stop / restart / reload [--no-wait] [--timeout <sec>]`：预检先行 + 异步就绪探测。
-  - `sheath status` / `sheath logs [-f] [-n]`：内核与系统服务状态及日志观测（复杂节点与流量监控由外部 Web Dashboard 负责）。
-  - `sheath doctor` / `sheath recover [--dry-run]`：平台专项只读自检与受控残留清理。
-  - `sheath self update` / `sheath uninstall [--keep-config]`：M5 交付用户目录安装脚本与自更新/卸载清理能力。
+### 3.1 全局约定与核心策略
+
+1. **无向导纯组合设计**：不提供 `sheath init` 交互向导；直接执行 `sheath`（无子命令）时输出精简状态摘要与 `--help`
+   指引，各命令执行后输出上下文“下一步提示”（next-step hints）。
+2. **全局自动化标志**：所有命令支持 `-y / --yes`（跳过确认提示）；在非交互终端（`!CanPrompt`
+   ）下遇到无法交互获取的输入时，打印明确提示引导用户传入对应参数并退出码 `2`。
+3. **统一 5 级配置解析优先级**（适用于 `check`、`run`、`start`、`restart`、`reload`、`service install`）：
+    1. 显式 `-c <file>` / `-C <dir>`（与 `-p/--profile` 互斥，同时传入返回退出码 `2`；用户手写文件绝对只读零修改）；
+    2. 显式 `-p <name>` / `--profile <name>`；
+    3. 当前激活配置（由 `sheath profile use <name>` 持久化）；
+    4. 本地仅存在 1 个缓存配置时自动选中；
+    5. TTY 下弹出 `SelectionPrompt` 选择（非 TTY 下提示传 `-p` 或先执行 `profile use`，返回退出码 `2`）。
+4. **双渠道内核库与 `PendingVersion` / `re-pin` 边界**：
+    - 目录结构（预留多核隔离命名空间，当前仅实现 `sing-box`）：`cores/<core_id>/stable/{versions,current}` 与
+      `cores/<core_id>/unstable/{versions,current}`（即 `cores/sing-box/...`），搭配独立清单 `cores/sing-box/manifest.json`
+      （含 `SchemaVersion=1`、`ActiveChannel`、`Stable`、`Unstable` 渠道状态），**不设顶层 `cores/current` 或全局
+      `cores.json`**；同时隔离可变运行时工作目录 `state/sing-box/` 与托管配置目录 `profiles/sing-box/`。`current` 在 Linux
+      为符号链接，Windows NTFS Junction（`CsWin32`）于 M5 接入（M1-A 先抛 `PlatformNotSupportedException` 占位）。
+    - 严格渠道过滤与版本校验：`stable` 仅拉取 `!prerelease`，`unstable` 仅拉取 `prerelease`；`CoreVersion` 执行 SemVer 2.0
+      比较，`< 1.14` 硬拦截返回 `1`。
+    - 渠道选择与切换：命令支持 `--stable` / `--unstable`（省略时作用于 `ActiveChannel`，首次安装默认 `stable`）。
+      `core use <version>` 跨渠道自动匹配目标版本并同步切换 `ActiveChannel`；`core use --stable|--unstable` 切换活动渠道；
+      `core use --system` 在 `settings.json`（含 `schema_version=1`、`default_core`、`cores.<id>`）写入
+      `cores["sing-box"].prefer_system_core = true`（保留 `cores/sing-box/` 与 `CurrentVersion` 不删除，仅切换发现优先级）。
+      **仅 `core use` 会改变 `ActiveChannel` 或 `prefer_system_core`**。
+    - 自动裁剪与显式清理：`install` / `upgrade` 激活后按渠道依据 `settings.json` 中 `cores.<id>.max_keep_versions`（默认
+      `5`，`>= 0`）自动保留最近版本（强制保护 `Current`、`Previous`、`Pending`；Windows 上被占用的历史版本目录跳过并告警）。
+      `core cleanup [--stable|--unstable] [--dry-run]` 显式清理除 `Current` 与 `Pending` 外的所有历史版本（**包含
+      `Previous`**，需确认或 `-y`）。
+    - **用户态 vs 系统服务锁定边界**：`PendingVersion` 仅作用于用户态——`sheath run` 与 `sheath service install/re-pin`
+      在执行前消费 `PendingVersion`；`sheath start` / `restart` 始终运行系统受保护目录中的已锁定服务副本，**不消费**用户态
+      `PendingVersion`。当 `core upgrade` / `core use` / `status` / `doctor` 检测到用户态活动内核与已锁定服务副本 SHA-256
+      不一致时，输出明确漂移告警并引导管理员执行 `service re-pin`。
+5. **Token、代理与镜像安全**：M1 本地配置文件不落盘任何敏感凭证——GitHub API Token 仅从环境变量 `GITHUB_TOKEN` / `GH_TOKEN`
+   读取并仅发送至 `api.github.com`；网络请求全权依赖 .NET BCL 自动检测系统代理及标准环境变量（`HTTP_PROXY` /
+   `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`）；下载镜像参考 `uv` 极简设计，不设专门的 `config`/`mirror` 子命令，按
+   **`--mirror <url>` > `settings.json`（`github_mirror_url`）** 两层优先级生效（支持 `--no-mirror` 单次直连绕过持久配置），且仅重写
+   `github.com` 资源下载链接。
+
+### 3.2 命令与退出码矩阵
+
+| 命令与语法                                                                                                |        里程碑         | 核心职责与关键行为约束                                                                                                                                                            | 主要退出码                          |
+|:----------------------------------------------------------------------------------------------------------|:---------------------:|:----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|:------------------------------------|
+| `sheath core install [version] [--stable\|--unstable] [--mirror <url>\|--no-mirror]`                      |         M1-A          | 从 GitHub Releases 拉取对应渠道（默认 `ActiveChannel`/`stable`）版本，校验 `>= 1.14` 与 SHA-256、流式解压并激活，随后按渠道裁剪保留 5 版；`--mirror` 仅本次覆盖 `settings.json`   | `0`, `1`, `2`                       |
+| `sheath core upgrade [--stable\|--unstable] [--apply\|--defer] [--mirror <url>\|--no-mirror]`             |         M1-A          | 升级渠道最新版本；TTY 下通过 `SelectionPrompt` 询问立即替换或延迟至下次启动；非 TTY 尝试立即应用（锁定时回退 `PendingVersion`）；若服务已锁定且版本漂移则提示 `re-pin`            | `0`, `1`, `2`                       |
+| `sheath core list [--stable\|--unstable]`                                                                 |         M1-A          | 以 `Table` 展示双渠道已安装版本、`Current`/`Previous`/`Pending` 标记与系统内核回退状态                                                                                            | `0`                                 |
+| `sheath core use [<version> \| --stable \| --unstable \| --previous \| --system]`                         |         M1-A          | 切换活动版本（自动匹配渠道并更新 `ActiveChannel`）、切换渠道、回切上一版本或切换系统 `PATH` 内核偏好（`prefer_system_core`）                                                      | `0`, `1`, `2`                       |
+| `sheath core verify [version] [--stable\|--unstable]`                                                     |         M1-A          | 校验本地内核文件完整性（SHA-256 与清单一致）、版本号 `>= 1.14` 及编译 `Tags`                                                                                                      | `0`, `1`, `2`                       |
+| `sheath core downgrade [--stable\|--unstable]`                                                            |         M1-A          | 回退当前/指定渠道至 `PreviousVersion`（若被锁则写入 `PendingVersion`）                                                                                                            | `0`, `1`, `2`                       |
+| `sheath core cleanup [--stable\|--unstable] [--dry-run]`                                                  |         M1-A          | 清理当前/指定渠道除 `Current` 与 `Pending` 外的全部历史版本（含 `Previous`）；需确认或 `-y`                                                                                       | `0`, `1`, `2`                       |
+| `sheath profile add <path\|url> [--name <name>] [--template <file>]`                                      |       M1-B / M2       | M1-B 支持本地文件复制缓存；M2 扩展原生 JSON URL、Base64/URI 离线解析与模板合并安全清洗，预检通过后写入托管目录                                                                    | `0`, `1`, `2`, `3`                  |
+| `sheath profile <list\|use\|remove\|show> [name]`                                                         |         M1-B          | 管理本地托管 `profiles/sing-box/` 缓存；`use` 设定当前激活配置；`remove` 需确认或 `-y`                                                                                            | `0`, `1`, `2`                       |
+| `sheath profile <update\|diff> [name]`                                                                    |          M2           | `update` 重新拉取/合并/清洗并在暂存副本运行 `sing-box check`，失败返回 `3` 且不覆盖可用配置；`diff` 展示差异摘要 `Table`                                                          | `0`, `1`, `2`, `3`                  |
+| `sheath check [-c <file>\|-C <dir>] [-D <dir>] [-p <name>] [--as-service]`                                |   M1-B (M3/M5 扩展)   | 核心调用外部 `sing-box check`（失败返回 `3`）+ `Utf8JsonReader` 轻量旁路审计；M3 扩展 Linux `--as-service` 权限与 SELinux 上下文审计，M5 补齐 Windows                             | `0`, `1`, `2`, `3`, `4`             |
+| `sheath run [-c <file>\|-C <dir>] [-D <dir>] [-p <name>] [--check]`                                       |         M1-B          | 启动前消费 `PendingVersion`；按 5 级规则解析配置；`--check` 时先预检；随后前台派生 `sing-box run` 并透传信号与 stdio                                                              | 预检 `1..4`；启动后透传子进程退出码 |
+| `sheath service <install\|remove\|re-pin\|enable\|disable> [--scope system\|user] [-c\|-C\|-p]`           | M3 (Linux) / M5 (Win) | 系统服务生命周期与内核锁定；仅存在单 scope 时自动检测，`install`/`re-pin` 消费用户态 `PendingVersion` 并由管理员复制锁定内核/宿主；`--scope system` 强制显式提权（`sudo`/管理员） | `0`, `1`, `2`, `3`, `4`, `5`        |
+| `sheath <start\|stop\|restart\|reload> [--scope system\|user] [-c\|-C\|-p] [--no-wait] [--timeout <sec>]` | M3 (Linux) / M5 (Win) | 服务启停与重载（单 scope 自动检测）；`start`/`restart`/`reload` 预检先行（失败返回 `3` 且保持运行中进程零断流），随后异步就绪/停止探针                                            | `0`, `1`, `2`, `3`, `4`, `5`, `6`   |
+| `sheath status [--scope system\|user] [--verbose]`                                                        | M3 (Linux) / M5 (Win) | 展示内核渠道、锁定指纹漂移、激活配置与服务状态（`Panel` / `--verbose` `Tree`）                                                                                                    | `0`, `2`, `5`                       |
+| `sheath logs [--scope system\|user] [-f] [-n <lines>]`                                                    | M3 (Linux) / M5 (Win) | 观测服务运行日志（M3 Linux `journald` / M5 Windows 只读状态管道与日志缓冲）                                                                                                       | `0`, `2`, `4`, `5`                  |
+| `sheath doctor [--scope system\|user]`                                                                    | M3 (Linux) / M5 (Win) | 平台专项只读深度体检（M3 SELinux/Polkit/linger；M5 Wintun/路由/DNS/Teredo；SHA-256 漂移）                                                                                         | `0`, `1`, `2`                       |
+| `sheath recover [--scope system\|user] [--dry-run]`                                                       | M3 (Linux) / M5 (Win) | 预览（`--dry-run`）并受控清理孤立服务、残留单元、Polkit 规则或锁死网卡/路由；非 `--dry-run` 需确认或 `-y`                                                                         | `0`, `1`, `2`, `4`                  |
+| `sheath self <update [--mirror <url>\|--no-mirror]\|uninstall [--keep-config]>`                           | M4 (Linux) / M5 (Win) | 自我更新与卸载；`self uninstall` 检测到已安装服务时先引导或清理后再移除自身                                                                                                       | `0`, `1`, `2`, `4`                  |
+| `sheath _service --manifest <path>`                                                                       |          M5           | **隐藏内部命令**：Windows SCM 托管宿主入口，不面向用户直接调用                                                                                                                    | Win32 服务退出码                    |
+
+- **退出码契约**：
+    - `0` 成功（含 `status` 查询与 `recover --dry-run` 预览）；
+    - `1` 通用/网络/完整性错误（含下载失败、SHA-256 校验失败、内核 `< 1.14`）；
+    - `2` 参数或交互缺失错误（互斥标志 `-c` + `-p`、缺少必需参数、非 TTY 无法消歧或未传 `-y`）；
+    - `3` 配置预检失败（`sing-box check` 失败；`reload`/`profile update` 拦截并返回 `3`）；
+    - `4` 权限不足（未提权执行 `--scope system` 管理操作、SELinux 拒绝或受保护目录/管道越权）；
+    - `5` 服务未安装或未运行；
+    - `6` 启动、停止或重载超时。
+    - *注：`sheath run` 在配置解析、内核准备与 `--check` 阶段遵循 `1..4`；成功启动 `sing-box run` 后直接透传子进程退出码。*
+
+### 3.3 典型端到端场景工作流
+
+1. **首次安装与配置（First-Time Setup）**
+   ```text
+   sheath core install [--mirror https://mirror.example/]   # 默认拉取最新 stable (>= 1.14)，校验 SHA-256 并激活（也可在 settings.json 中持久化 github_mirror_url）
+   sheath profile add ./config.json    # 自动校验并缓存（首个配置自动设为激活状态）
+   sheath run --check                  # 预检后前台试运行验证连通性
+   ```
+2. **日常内核升级与配置切换（Daily Switch & Upgrade）**
+   ```text
+   sheath core upgrade                 # 校验下载；TTY 选择立即替换或写入 PendingVersion；若服务漂移则提示 re-pin
+   sheath profile update               # 拉取/合并订阅并预检暂存副本，失败返回 3 不破坏现有配置
+   sheath reload                       # 预检通过后零断流重载（若已升级内核且需服务生效，先执行 sudo sheath service re-pin）
+   ```
+3. **安全服务部署与零断流重载（Safe Service Deploy & Zero-Downtime Reload）**
+   ```text
+   sheath doctor                       # 部署前检查权限、SELinux/Wintun、sysusers 等前置条件
+   sudo sheath service install --scope system   # 管理员复制锁定内核与宿主，生成服务单元/Polkit 规则
+   sheath start                        # Linux 配好 Polkit 后免密启动：预检 -> 拉起 -> 异步就绪探针
+   sheath reload                       # 修改配置后重载：先跑 sing-box check，失败返回 3 且原 PID 零断流
+   ```
+4. **故障排查与受控清理（Troubleshooting & Recovery）**
+   ```text
+   sheath status --verbose             # 检查内核渠道、re-pin 漂移标记、激活配置与服务状态
+   sheath logs -n 100                  # 查看近期运行日志
+   sheath doctor                       # 只读诊断平台环境与网络冲突
+   sheath recover --dry-run && sheath recover   # 先预览残留项，确认后执行受控清理
+   ```
 
 ---
 
 ## 4. 分阶段开发里程碑
 
-### **M1：核心骨架、内核管理与本地运行**
+### **M1-A：工程骨架、设置管理与双渠道内核管理（Linux 优先）**
 - **交付范围**：
-  1. 搭建 `.NET 10 + NativeAOT` 工程、`tests/Sheath.Tests`（xUnit）与 `System.CommandLine 3.0.0` + `Spectre.Console`（TTY 感知输出适配器）。
-  2. 实现 `sheath core <install|upgrade|list|use|verify|downgrade>`：GitHub Releases API 解析、`assets[].digest`/正文 SHA-256 校验、流式解压（`ZipFile` / `GZipStream`+`TarReader`）、代理/镜像支持、`upgrade` 立即/延迟替换与 `downgrade` 回退。
-  3. 实现内核发现（Sheath 托管目录 > `PATH` > 平台默认路径）、版本校验（`≥ 1.14` 硬拦截）、编译标签解析与 SHA-256 指纹计算。
-  4. 实现 `sheath profile <add|list|use|remove|show>`（本地复制缓存）及 `sheath check` / `sheath run`。
-- **验收门禁（DoD）**：
-  - `dotnet test` 全部通过；`dotnet publish -c Release` 开启 `TrimMode=full` 与 `TreatWarningsAsErrors=true` 零警告通过。
-  - 产物不依赖 `.NET` 运行时与 `libicu`。
-  - 对用户手写 `-c/-C` 配置执行命令后，原文件字节 SHA-256 零变化。
+    1. 完善 `.NET 10 + NativeAOT` 工程（`TrimMode=full`、`TreatWarningsAsErrors=true`、
+       `[assembly: DisableRuntimeMarshalling]`）、`tests/Sheath.Tests`（`xunit.v3` + MTP）与 `System.CommandLine 3.0.1`
+       根命令树（修正 `Program.cs` 命令描述拼写，接入 `-y/--yes` 与 `CliOutput.CanPrompt` + 5 阶段非嵌套封装）；**本阶段暂不引入
+       `Microsoft.Windows.CsWin32`**。
+    2. 精简 `SettingsStore`（不设独立 `config` / `mirror` 子命令）：在 `settings.json` 中使用带 `schema_version = 1` 与
+       `default_core = "sing-box"` 的结构，读取 `github_mirror_url` 与持久化 `cores.<id>`（含 `prefer_system_core` 与
+       `max_keep_versions`，默认 `5`，`>= 0`；零敏感凭证落盘），配合 `--mirror <url>` > `settings.json` 两层镜像优先级及
+       `--no-mirror`；GitHub Token 仅从环境变量 `GITHUB_TOKEN` / `GH_TOKEN` 读取并仅向 `api.github.com` 附带鉴权头；网络由
+       .NET BCL 自动检测系统代理及标准环境变量。
+    3. 改造并完善 `sheath core <install|upgrade|list|use|verify|downgrade|cleanup>`：
+        - 将当前 `SheathPaths` / `CoreManifestDto` / `CoreStore` 升级为面向未来多核扩展的隔离目录与双渠道结构（
+          `cores/sing-box/{stable,unstable}/{versions,current}`、`cores/sing-box/manifest.json`（含 `schema_version = 1`
+          ），预留 `state/sing-box/` 与 `profiles/sing-box/` 路径方法，移除顶层 `cores/cores.json` 与 `cores/current`）。
+        - 实现跨平台目录链接抽象：Linux 侧使用 `Directory.CreateSymbolicLink`，Windows 分支暂抛
+          `PlatformNotSupportedException` 占位（M5 再引入 `CsWin32` NTFS Junction）；现有 `Core/` 中的纯 BCL Windows
+          逻辑保持不变。
+        - 扩展 `GitHubReleaseClient` 支持 Releases 列表分页与严格 `prerelease` 渠道过滤、`assets[].digest`/正文 SHA-256
+          校验、流式解压（`ZipArchive` / `GZipStream` + `TarReader`）、自动系统代理与两层镜像优先级（`--mirror` >
+          `settings.json`，支持 `--no-mirror`）。
+        - 实现 `upgrade` 交互选择 / `--apply` / `--defer` / 写入 `PendingVersion`、按渠道保留最近 5 版自动裁剪、`use`
+          （版本/渠道/`--previous`/`--system`）、`verify`、`downgrade` 与 `cleanup [--dry-run]`。
+    4. 完善 `CoreLocator`（支持 `prefer_system_core` 旁路、渠道 `current` > `PATH` > 平台默认路径）与 `CoreInspector`（完整
+       SemVer 2.0 比较、`>= 1.14` 硬拦截、编译 `Tags` 解析与 SHA-256 指纹）。
+
+### **M1-B：本地配置缓存、预检与前台运行（Linux 优先）**
+
+- **交付范围**：
+    1. 实现 `sheath profile <add|list|use|remove|show>`（本地配置复制缓存至 `profiles/sing-box/`，含 `schema_version = 1`
+       清单）及统一 5 级配置解析引擎。
+    2. 实现 `sheath check [-c|-C] [-D] [-p|--profile] [--as-service]`：调用外部 `sing-box check`（失败返回 `3`），附加
+       `Utf8JsonReader` 只读旁路审计（`-C` 目录 `.jsonc` 提醒、1.14+ 废弃字段提醒，并预留 `--as-service` 服务审计扩展点）。
+    3. 实现 `sheath run [-c|-C] [-D] [-p|--profile] [--check]`：启动前消费 `PendingVersion`，按需预检后直接派生前台
+       `sing-box run`，通过 `PosixSignalRegistration`（Windows 预留 `Console.CancelKeyPress`）透传信号与
+       stdout/stderr，并透传子进程退出码。
+- **M1 验收门禁（DoD）**：
+    - `dotnet test`（`xunit.v3`）全部通过。
+    - 在 Linux（`linux-x64`）下执行 `dotnet publish -c Release`（`TrimMode=full` + `TreatWarningsAsErrors=true`）零警告通过。
+    - 产物不依赖 `.NET` 运行时与 `libicu`；非 TTY / 重定向输入下所有命令不挂起、无 ANSI 乱码。
+    - 对用户手写 `-c/-C` 配置执行任意命令后，原文件字节 SHA-256 零变化。
 
 ### **M2：订阅导入与模板合并**
 - **交付范围**：
-  1. 扩展 `sheath profile` 支持 `sing-box` 原生 JSON 订阅 URL 与通用 Base64/URI 协议本地离线解析（纯 BCL，100% NativeAOT 安全）。
-  2. 实现 JSON 模板覆写合并（`JsonNode` + `Utf8JsonWriter`）、`profile update / diff`、安全清洗（禁默认 `0.0.0.0` `external_controller`、路径逃逸拦截）与 `sing-box check` 预检保护（坏订阅不覆盖可用配置）。
-- **验收门禁（DoD）**：
-  - 离线解析与合并无反射/AOT 警告；合并产物通过 `sing-box check` 后才允许生效。
+    1. 扩展 `sheath profile add` 与新增 `sheath profile <update|diff>`，支持 `sing-box` 原生 JSON 订阅 URL 与通用
+       Base64/URI 协议本地离线解析（纯 BCL，100% NativeAOT 安全）。
+    2. 实现 JSON 模板覆写合并（`JsonNode` + `Utf8JsonWriter`）、安全清洗（禁默认 `0.0.0.0` `external_controller`
+       、路径逃逸拦截）、暂存副本 `sing-box check` 预检保护（失败返回 `3`，绝不覆盖可用配置），以及含订阅源 URL 的托管元数据落盘
+       `0600`（`UnixFileMode`）权限保护。
+- **M2 验收门禁（DoD）**：
+    - 离线解析与模板合并零反射 / AOT 裁剪警告；仅当暂存合并产物通过 `sing-box check` 后才原子替换生效配置。
 
 ### **M3：Linux / Fedora 原生服务（系统级 + 用户级）与深度诊断**
 - **交付范围**：
-  1. `--scope system`：管理员复制并锁定内核至受保护目录（`/usr/local/lib/sheath/`，`bin_t`），生成 `/etc/systemd/system/sheath-sing-box.service`（`User=sing-box` + 最小 Capabilities + `NoNewPrivileges=yes`），检测并触发 `systemd-sysusers`，拦截 SELinux Enforcing 下非 `bin_t` 路径。
-  2. `--scope user`：生成 `~/.config/systemd/user/sheath-sing-box.service`，支持 `sing-box 1.14+` `tun.netns` 全链路零特权运行与 `loginctl enable-linger` 检查。
-  3. 精细化 Polkit 规则生成（仅匹配 `org.freedesktop.systemd1.manage-units` 单一单元与 `start/stop/restart/reload`；`install/uninstall/re-pin/enable/disable` 强制显式 `sudo`）。
-  4. `start/stop/restart/reload`（预检 + `journald` 异步就绪探针）、`status`、`logs` 与 Fedora 专项 `doctor` / `recover`。
-- **验收门禁（DoD）**：
+    1. 实现 `sheath service <install|remove|re-pin|enable|disable> [--scope system|user]`（仅单 scope 安装时自动检测；系统级管理强制显式
+       `sudo`）：
+        - `--scope system`：管理员消费 `PendingVersion` 并将已校验内核复制锁定至受保护目录（`/usr/local/lib/sheath/`，
+          `bin_t`），写入带 `schema_version = 1` 与 `core_id` 的受保护 `service-manifest.json`，生成
+          `/etc/systemd/system/sheath.service`（或过渡兼容单位名，`User=sing-box` + 最小 Capabilities +
+          `NoNewPrivileges=yes`），检测并触发 `systemd-sysusers`，拦截 SELinux Enforcing 下非 `bin_t` 路径；生成精细化
+          Polkit 规则（仅匹配 `org.freedesktop.systemd1.manage-units` 单一单元与 `start/stop/restart/reload` 四动词）。
+        - `--scope user`：生成 `~/.config/systemd/user/sheath.service`，支持 `sing-box 1.14+` `tun.netns` 全链路零特权运行与
+          `loginctl enable-linger` 检查。
+    2. 扩展 `check --as-service` 服务上下文审计；通过 `ProcessRunner` + BCL 实现 `start/stop/restart/reload`（预检先行 +
+       `journald` 异步就绪探针，检测并提示服务 `re-pin` 指纹漂移）、`status`、`logs` 与 Fedora 专项 `doctor` /
+       `recover [--dry-run]`（不直接 P/Invoke `libsystemd.so` / `libselinux.so`）。
+- **M3 验收门禁（DoD）**：
   - 在 Fedora（SELinux Enforcing）环境中，`--scope system` 一次拉起 `1.14+` TUN + `auto_redirect` 无 AVC 拒绝日志；`--scope user` 正常运行。
   - 配置 Polkit 后普通用户免密 `start/stop/reload` 成功，越权操作其他 systemd 单元被 Polkit 拒绝。
   - 构造坏配置执行 `sheath reload` 时预检拦截返回退出码 `3`，原运行中内核 PID 不变、零断流。
 
-### **M4：Windows SCM 托管与 Session 0 治理**
+### **M4：Linux GitHub Releases 自动化交付与自管理**
 - **交付范围**：
-  1. 手写 `[LibraryImport]` 实现 Win32 SCM 托管循环（`sheath _service --manifest <path>`），由管理员将已校验内核与托管宿主复制锁定至 `%ProgramData%\sheath\`（管理员独占可写）。
-  2. 实现 Session 0 私有控制台（`AllocConsole` + `SetConsoleCtrlHandler`）+ `CREATE_NEW_PROCESS_GROUP` + Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）+ `CTRL_BREAK_EVENT` 优雅退出与 `TerminateJobObject` 兜底。
-  3. 实现 `PipeOptions.FirstPipeInstance` + 严格 DACL（SYSTEM / Administrators / 安装用户 SID）的只读状态命名管道与 `status` / `logs` 集成。
-  4. 适配 Windows 11 24H2+ 原生 `sudo` 提示，完成 Windows 版 `doctor` / `recover`（Wintun / 路由 / DNS / Teredo 冲突）。
-- **验收门禁（DoD）**：
-  - 在**真实注册的 Windows Service（Session 0）**下实测 `sheath stop`：Wintun 网卡与路由在宽限期内正常回收，未触发强杀；强杀托管进程时 Job Object 自动回收子进程无残留；低权账号无法改写清单、托管二进制或访问非授权管道。
+    1. 配置 GitHub Actions Linux 双架构原生构建矩阵：`ubuntu-24.04`（`linux-x64`）、`ubuntu-24.04-arm`（`linux-arm64`）。
+    2. 自动打包 `.tar.gz` 至 GitHub Releases，附带 `.sha256` 校验文件与 Release Attestation 构建溯源证明。
+    3. 仿照 `uv` 提供 Linux 用户目录安装脚本（`install.sh`）、`sheath self update [--mirror <url>|--no-mirror]` 与
+       `sheath self uninstall [--keep-config]`（检测到 M3 已安装服务时先引导或清理后再移除自身）。
+- **M4 验收门禁（DoD）**：
+    - GitHub Actions Linux 双架构 NativeAOT 构建、`dotnet test` 与 Release Attestation 全部通过；通过安装脚本部署后可完成
+      `sheath self update` 与 `sheath self uninstall` 闭环验证。
 
-### **M5：GitHub Releases 自动化交付与自管理**
+### **M5：Windows 全量支持、Session 0 治理与四端交付**
 - **交付范围**：
-  1. 配置 GitHub Actions 四架构原生构建矩阵：`ubuntu-24.04`（`linux-x64`）、`ubuntu-24.04-arm`（`linux-arm64`）、`windows-2025`（`win-x64`）、`windows-11-arm`（`win-arm64`）。
-  2. 自动打包 `.tar.gz` / `.zip` 至 GitHub Releases，附带 `.sha256` 校验文件与 Release Attestation 构建溯源证明。
-  3. 仿照 `uv` 提供用户目录安装脚本、`sheath self update` 与 `sheath uninstall [--keep-config]`。
-  - *注：Clash YAML 订阅转换、Fedora COPR RPM 与 Windows Winget / Scoop 渠道留待后续版本按需扩展。*
+    1. **引入 `Microsoft.Windows.CsWin32` 与 Windows NativeAOT CI 前置门禁**：在 `Sheath.csproj` 启用
+       `CsWin32RunAsBuildTask=true` 与 `NativeMethods.json` `"allowMarshaling": false`；在 `windows-2025`（
+       `TrimMode=full` + `TreatWarningsAsErrors=true`）实测 `NamedPipeServerStreamAcl` 与 `Microsoft.Win32.Registry` 无
+       `IL2026`/`IL3050` 裁剪告警（若存在裁剪告警则切换为 `CsWin32` SDDL 兜底方案）。
+    2. 补齐 M1-A 预留的 Windows 目录链接：通过 `CsWin32`（`CreateFileW` + `DeviceIoControl` `FSCTL_SET_REPARSE_POINT` +
+       `SafeFileHandle`）实现非特权 Windows NTFS Directory Junction，并完善 `CoreStore` 裁剪跳过被锁旧版本目录逻辑与
+       `upgrade` 文件锁回退 `PendingVersion`。
+    3. 通过 `CsWin32` 实现 Win32 SCM 托管循环（隐藏内部命令 `sheath _service --manifest <path>`），
+       `service install/remove/re-pin/enable/disable` 由管理员消费 `PendingVersion` 并复制锁定内核与托管宿主至
+       `%ProgramData%\sheath\`（管理员独占可写）。
+    4. 实现 Session 0 私有控制台（`CsWin32`：`AllocConsole` + `FreeConsole` + `SetConsoleCtrlHandler` +
+       `GenerateConsoleCtrlEvent`）+ .NET 10 BCL `ProcessStartInfo.CreateNewProcessGroup = true` + `CsWin32` Job Object（
+       `CreateJobObjectW` / `SetInformationJobObject` `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` /
+       `AssignProcessToJobObject(..., process.SafeHandle)` / `TerminateJobObject`）+ `CTRL_BREAK_EVENT` 优雅退出。
+    5. 实现 `PipeOptions.FirstPipeInstance` + 严格 DACL（SYSTEM / Administrators / 安装用户 SID，严禁 `WorldSid`
+       ）的只读状态与日志命名管道，打通 `start/stop/restart/reload`、`status` / `logs` 与 `--scope` 自动检测。
+    6. 适配 Windows 11 24H2+ 原生 `sudo` 探测（`OperatingSystem.IsWindowsVersionAtLeast(10, 0, 26100)` + `Registry`），完成
+       Windows 版 `doctor` / `recover [--dry-run]`（Wintun / 路由 / DNS / Teredo 冲突与 SHA-256 漂移检测）、Windows
+       `self update`（运行中重命名自替换）与 PowerShell 安装脚本，并把 `windows-2025`（`win-x64`）和 `windows-11-arm`（
+       `win-arm64`）并入 GitHub Actions 四架构交付矩阵（`.zip` + `.sha256` + Attestation）。
+- **M5 验收门禁（DoD）**：
+    - 在**真实注册的 Windows Service（Session 0）**下实测 `sheath stop`：Wintun 网卡与路由在宽限期内正常回收，未触发强杀；强杀托管进程时
+      Job Object 自动回收子进程无残留；低权账号无法改写清单、托管二进制或访问非授权管道；四架构 CI 发布矩阵全绿。
+
+---
+
+## 5. 未来演进规划（Post-M5：多代理内核支持与生态扩展）
+
+> **当前边界说明**：M1–M5 阶段严格聚焦于 `sing-box`（1.14+）单内核与 Linux / Windows 跨平台闭环交付，不提前引入多内核运行时复杂度。以下多内核架构与生态能力留待
+> M5 完成后按需演进。
+
+### 5.1 多代理内核持久化与运行时架构（规划基线：`sing-box` / `mihomo` / `xray`）
+
+1. **核心激活与路由语义**：
+    - 各内置内核独立维护自己的激活版本与偏好（`CurrentVersion`、`PreviousVersion`、`PendingVersion`、`ActiveChannel`、
+      `PreferSystemCore`），同时在 `settings.json` 中记录全局 `default_core`（默认 `sing-box`）。
+    - 运行时优先按配置绑定或显式参数路由到目标内核，未指定时回退至 `default_core`。
+2. **渠道统一与核心注册表**：
+    - 所有支持内核统一采用 `stable` / `unstable` 双渠道发布规则（`!prerelease` vs `prerelease`），保持 `--stable` /
+      `--unstable` CLI 心智一致。
+    - 代码层通过内置核心描述符注册表区分各内核的可执行文件名、版本探测命令、Release 匹配规则（含滚动 tag 映射为 `SourceTag`
+      ）、预检命令及伴随资产过滤规则。
+3. **目录布局、读写分离与配置隔离**：
+    - **不可变内核库**：按核心拆分为 `cores/<core_id>/manifest.json` 与
+      `cores/<core_id>/{stable,unstable}/{versions,current}`，保持只读不可变与 SHA-256 完整性校验；随附只读数据文件（如
+      `xray` 发行包自带的 `geoip.dat`、`geosite.dat`）纳入伴随文件哈希清单。
+    - **可变运行时工作目录**：将内核运行时写入的动态数据与缓存（如 `mihomo` 的 `cache.db`、`providers/`、自动更新的 geo
+      数据库）统一隔离至 `DataRoot/state/<core_id>/`，避免污染不可变版本目录与破坏哈希校验。
+    - **配置物理隔离**：不同内核配置互不兼容，`ConfigRoot/profiles/` 按 `profiles/<core_id>/<name>/` 隔离存储，并为每个内核独立维护
+      `active_profile`；手写 `-c / -C` 仍保持绝对只读零侵入。
+4. **单槽位系统服务锁定**：
+    - 维持单一系统/用户服务槽位（统一服务单元与单单元 Polkit 规则），在受保护目录中的 `service-manifest.json` 显式记录当前锁定的
+      `core_id`、主二进制及伴随资产 SHA-256、绑定配置路径与只读工作目录；跨内核切换服务通过 `service install / re-pin`
+      原子替换。
+5. **Schema 版本化与零迁移演进**：
+    - 所有持久化清单（`cores/<core_id>/manifest.json`、`settings.json`、`profiles/<core_id>/profiles.json`、
+      `service-manifest.json`）自 M1 起统一采用 `schema_version = 1` 并按多核目录命名空间落盘（M1–M5 仅启用 `sing-box`）。
+    - Post-M5 接入 `mihomo` / `xray` 时无需对既有 `cores/sing-box/`、`profiles/sing-box/`、`state/sing-box/` 或
+      `settings.json` 执行目录搬迁；写入并发继续沿用 `StoreHelper` 临时文件 + `Flush(true)` + `File.Move` 单次写入原子替换策略。
+
+### 5.2 其余 Post-M5 生态扩展
+
+- 基于 `System.CommandLine` `RootCommand` 遍历生成静态 Shell 补全脚本（不使用 `dotnet-suggest`）。
+- 订阅转换扩展（如 Clash YAML 订阅转换，随 `mihomo` / 多核配置生态一并评估）。
+- 分发渠道扩展：Fedora COPR RPM 与 Windows Winget / Scoop 打包发布。

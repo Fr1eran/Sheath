@@ -7,33 +7,37 @@ internal enum CoreSource
     SystemDefault,
 }
 
-internal sealed record LocatedCore(string BinaryPath, CoreSource Source);
+internal sealed record LocatedCore(
+    string BinaryPath,
+    CoreSource Source,
+    CoreChannel? Channel = null
+);
 
-internal sealed class CoreLocator
+internal sealed class CoreLocator(
+    SheathPaths paths,
+    string? pathOverride = null,
+    IReadOnlyList<string>? defaultCandidatesOverride = null)
 {
-    private readonly IReadOnlyList<string>? _defaultCandidatesOverride;
-    private readonly string? _pathOverride;
-    private readonly SheathPaths _paths;
-
-    public CoreLocator(
-        SheathPaths paths,
-        string? pathOverride = null,
-        IReadOnlyList<string>? defaultCandidatesOverride = null
-    )
+    public LocatedCore? Locate(
+        CoreChannel activeChannel,
+        bool preferSystemCore = false,
+        string coreId = SheathPaths.DefaultCoreId)
     {
-        _paths = paths;
-        _pathOverride = pathOverride;
-        _defaultCandidatesOverride = defaultCandidatesOverride;
-    }
-
-    public LocatedCore? Locate()
-    {
-        if (IsRunnableFile(_paths.CurrentCoreBinaryPath))
+        if (!preferSystemCore)
         {
-            return new LocatedCore(_paths.CurrentCoreBinaryPath, CoreSource.Managed);
+            var managedPath = paths.GetChannelCurrentBinaryPath(activeChannel, coreId);
+            if (IsRunnableFile(managedPath))
+            {
+                return new LocatedCore(managedPath, CoreSource.Managed, activeChannel);
+            }
         }
 
-        string? rawPath = _pathOverride ?? Environment.GetEnvironmentVariable("PATH");
+        return LocateExternal();
+    }
+
+    public LocatedCore? LocateExternal()
+    {
+        var rawPath = pathOverride ?? Environment.GetEnvironmentVariable("PATH");
         if (!string.IsNullOrWhiteSpace(rawPath))
         {
             // Search executable core file in PATH
@@ -50,7 +54,7 @@ internal sealed class CoreLocator
                     continue;
                 }
 
-                string candidate = Path.Combine(dir, SheathPaths.CoreExecutableName);
+                var candidate = Path.Combine(dir, SheathPaths.CoreExecutableName);
                 if (IsRunnableFile(candidate))
                 {
                     return new LocatedCore(candidate, CoreSource.Path);
@@ -60,7 +64,7 @@ internal sealed class CoreLocator
 
         // Cannot find in PATH, try search some platform specific directories
         IReadOnlyList<string> candidates =
-            _defaultCandidatesOverride ?? GetPlatformDefaultCandidates();
+            defaultCandidatesOverride ?? GetPlatformDefaultCandidates();
         foreach (var candidate in candidates)
         {
             if (IsRunnableFile(candidate))
@@ -76,7 +80,7 @@ internal sealed class CoreLocator
     {
         if (OperatingSystem.IsWindows())
         {
-            string programFiles = Environment.GetFolderPath(
+            var programFiles = Environment.GetFolderPath(
                 Environment.SpecialFolder.ProgramFiles
             );
             return string.IsNullOrWhiteSpace(programFiles)
@@ -90,7 +94,7 @@ internal sealed class CoreLocator
             Path.Combine("/usr/bin", SheathPaths.CoreExecutableName),
         };
 
-        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         if (!string.IsNullOrWhiteSpace(home))
         {
             candidates.Add(Path.Combine(home, ".local", "bin", SheathPaths.CoreExecutableName));

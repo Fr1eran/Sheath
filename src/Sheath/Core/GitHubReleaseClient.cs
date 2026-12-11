@@ -17,24 +17,43 @@ internal sealed record ResolvedReleaseAsset(
     long Size
 );
 
-internal sealed class GitHubReleaseClient(HttpClient httpClient)
+internal sealed class GitHubReleaseClient(HttpClient httpClient, string? githubToken = null)
 {
-    private const string ReleaseApiBase = "https://api.github.com/repos/SagerNet/sing-box/releases";
+    private const string SingBoxReleaseApiBase = "https://api.github.com/repos/SagerNet/sing-box/releases";
+    private const long ProgressReportIntervalMs = 80;
+    private readonly string? _githubToken = string.IsNullOrWhiteSpace(githubToken) ? null : githubToken.Trim();
 
-    public static HttpClient CreateHttpClient(string? proxyUrl = null)
+    public static string? ResolveGitHubToken(Func<string, string?>? getEnvironmentVariable = null)
     {
-        var handler = new SocketsHttpHandler
-        {
-            PooledConnectionLifetime = TimeSpan.FromMinutes(2)
-        };
+        getEnvironmentVariable ??= Environment.GetEnvironmentVariable;
 
-        if (!string.IsNullOrWhiteSpace(proxyUrl))
+        return ReadAndValidateToken(getEnvironmentVariable, "GITHUB_TOKEN")
+               ?? ReadAndValidateToken(getEnvironmentVariable, "GH_TOKEN");
+    }
+
+    private static string? ReadAndValidateToken(Func<string, string?> getEnvironmentVariable, string name)
+    {
+        var raw = getEnvironmentVariable(name);
+        if (string.IsNullOrWhiteSpace(raw))
         {
-            handler.Proxy = new WebProxy(proxyUrl);
-            handler.UseProxy = true;
+            return null;
         }
 
-        var client = new HttpClient(handler)
+        var trimmed = raw.Trim();
+
+        if (trimmed.Any(char.IsWhiteSpace))
+        {
+            throw new InvalidOperationException(
+                $"Environment variable '{name}' contains whitespace or newline characters."
+            );
+        }
+
+        return trimmed;
+    }
+
+    public static HttpClient CreateHttpClient()
+    {
+        var client = new HttpClient
         {
             Timeout = TimeSpan.FromMinutes(10)
         };
@@ -48,21 +67,81 @@ internal sealed class GitHubReleaseClient(HttpClient httpClient)
         return client;
     }
 
-    public async Task<GitHubReleaseDto> GetReleaseAsync(
-        string? version = null,
-        CancellationToken ct = default
-    )
+    public async Task<GitHubReleaseDto> GetLatestReleaseAsync(
+        CoreChannel channel,
+        CancellationToken ct = default)
     {
-        string url = string.IsNullOrWhiteSpace(version)
-            ? $"{ReleaseApiBase}/latest"
-            : $"{ReleaseApiBase}/tags/{Uri.EscapeDataString(NormalizeTag(version))}";
+        switch (channel)
+        {
+            case CoreChannel.Stable:
+            {
+                string url = $"{SingBoxReleaseApiBase}/latest";
+                using var request = CreateApiGetRequest(url);
+                using var response = await SendAsync(
+                    request,
+                    HttpCompletionOption.ResponseContentRead,
+                    "Latest stable release",
+                    ct);
 
-        using HttpResponseMessage response = await httpClient.GetAsync(url, ct);
-        response.EnsureSuccessStatusCode();
+                var release = await response.Content.ReadFromJsonAsync(
+                                  SheathJsonContext.Default.GitHubReleaseDto,
+                                  ct)
+                              ?? throw new InvalidDataException(
+                                  "The GitHub Releases API returned an empty JSON payload.");
+
+                if (release.Draft || release.Prerelease)
+                {
+                    throw new InvalidDataException(
+                        $"Latest release '{release.TagName}' is marked as draft or prerelease and cannot be used for the stable channel.");
+                }
+
+                return release;
+            }
+            case CoreChannel.Unstable:
+            {
+                string url = $"{SingBoxReleaseApiBase}?per_page=20";
+                using var request = CreateApiGetRequest(url);
+                using var response = await SendAsync(
+                    request,
+                    HttpCompletionOption.ResponseContentRead,
+                    "GitHub releases list",
+                    ct);
+
+                var releases = await response.Content.ReadFromJsonAsync(
+                                   SheathJsonContext.Default.GitHubReleaseDtoArray,
+                                   ct)
+                               ?? throw new InvalidDataException(
+                                   "The GitHub Releases API returned an empty JSON payload.");
+
+                return releases.FirstOrDefault(static r => !r.Draft && r.Prerelease)
+                       ?? throw new InvalidOperationException(
+                           "No non-draft prerelease was found in the latest 20 GitHub releases for the unstable channel.");
+            }
+            default:
+                throw new ArgumentOutOfRangeException(nameof(channel), channel, null);
+        }
+    }
+
+    public async Task<GitHubReleaseDto> GetReleaseAsync(
+        string version,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(version);
+
+        string tag = NormalizeTag(version.Trim());
+        string url = $"{SingBoxReleaseApiBase}/tags/{Uri.EscapeDataString(tag)}";
+
+        using var request = CreateApiGetRequest(url);
+        using var response = await SendAsync(
+            request,
+            HttpCompletionOption.ResponseContentRead,
+            $"Release tag '{tag}'",
+            ct);
 
         return await response.Content.ReadFromJsonAsync(
-                   SheathJsonContext.Default.GitHubReleaseDto, ct)
-               ?? throw new InvalidDataException("The GitHub Releases API returned an empty JSON payload");
+                   SheathJsonContext.Default.GitHubReleaseDto,
+                   ct)
+               ?? throw new InvalidDataException("The GitHub Releases API returned an empty JSON payload.");
     }
 
     public static ResolvedReleaseAsset ResolvePlatformAsset(
@@ -100,12 +179,17 @@ internal sealed class GitHubReleaseClient(HttpClient httpClient)
                 destinationFilePath,
                 async (tempPath, token) =>
                 {
-                    using var response = await httpClient.GetAsync(
-                        downloadUrl, HttpCompletionOption.ResponseHeadersRead, token);
-                    response.EnsureSuccessStatusCode();
+                    using var request = new HttpRequestMessage(HttpMethod.Get, downloadUrl);
+                    using var response = await SendAsync(
+                        request,
+                        HttpCompletionOption.ResponseHeadersRead,
+                        $"Download asset at '{downloadUrl}'",
+                        token);
 
                     var totalBytes = response.Content.Headers.ContentLength;
                     long bytesRead = 0;
+                    long lastReportTick = Environment.TickCount64;
+                    long lastReportedBytes = -1;
 
                     await using Stream remoteStream = await response.Content.ReadAsStreamAsync(token);
                     using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -119,8 +203,23 @@ internal sealed class GitHubReleaseClient(HttpClient httpClient)
                             await fileStream.WriteAsync(buffer.AsMemory(0, read), token);
                             hasher.AppendData(buffer.AsSpan(0, read));
                             bytesRead += read;
-                            progress?.Report(new DownloadProgress(bytesRead, totalBytes));
+
+                            if (progress is not null)
+                            {
+                                long now = Environment.TickCount64;
+                                if (now - lastReportTick >= ProgressReportIntervalMs)
+                                {
+                                    progress.Report(new DownloadProgress(bytesRead, totalBytes));
+                                    lastReportTick = now;
+                                    lastReportedBytes = bytesRead;
+                                }
+                            }
                         }
+                    }
+
+                    if (progress is not null && lastReportedBytes != bytesRead)
+                    {
+                        progress.Report(new DownloadProgress(bytesRead, totalBytes));
                     }
 
                     var actualSha256 = Convert.ToHexStringLower(hasher.GetHashAndReset());
@@ -136,6 +235,53 @@ internal sealed class GitHubReleaseClient(HttpClient httpClient)
         {
             ArrayPool<byte>.Shared.Return(buffer);
         }
+    }
+
+    private HttpRequestMessage CreateApiGetRequest(string url)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, url);
+        if (_githubToken is not null
+            && Uri.TryCreate(url, UriKind.Absolute, out Uri? uri)
+            && uri.Host.Equals("api.github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _githubToken);
+        }
+
+        return request;
+    }
+
+    private async Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request,
+        HttpCompletionOption completionOption,
+        string notFoundDetail,
+        CancellationToken ct)
+    {
+        var response = await httpClient.SendAsync(request, completionOption, ct);
+        if (!response.IsSuccessStatusCode)
+        {
+            using (response)
+            {
+                throw CreateHttpStatusException(response, notFoundDetail);
+            }
+        }
+
+        return response;
+    }
+
+    private static HttpRequestException CreateHttpStatusException(
+        HttpResponseMessage response,
+        string notFoundDetail)
+    {
+        int status = (int)response.StatusCode;
+        string message = response.StatusCode switch
+        {
+            HttpStatusCode.NotFound => $"{notFoundDetail} was not found (HTTP 404).",
+            HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests =>
+                $"GitHub request rate-limited or forbidden (HTTP {status}). Set the GITHUB_TOKEN or GH_TOKEN environment variable to authenticate API requests and increase rate limits.",
+            _ => $"HTTP request failed with status {status} ({response.ReasonPhrase})."
+        };
+
+        return new HttpRequestException(message, inner: null, statusCode: response.StatusCode);
     }
 
     internal static string ExtractSha256(GitHubAssetDto asset, string? releaseBody)
@@ -248,7 +394,7 @@ internal sealed class GitHubReleaseClient(HttpClient httpClient)
             Architecture.X64 => "amd64",
             Architecture.Arm64 => "arm64",
             var unsupported =>
-                throw new PlatformNotSupportedException($" Unsupported CPU architecture: {unsupported}")
+                throw new PlatformNotSupportedException($"Unsupported CPU architecture: {unsupported}")
         };
 
     private static string NormalizeTag(string version) =>

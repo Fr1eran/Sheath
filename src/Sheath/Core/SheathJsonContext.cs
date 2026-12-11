@@ -2,22 +2,61 @@ using System.Text.Json.Serialization;
 
 namespace Sheath.Core;
 
-internal sealed class SheathSettingsDto
+internal sealed class CoreSettingsDto
 {
-    [JsonPropertyName("github_mirror_url")]
-    public string? GitHubMirrorUrl { get; set; }
+    public const int DefaultMaxKeepVersions = 5;
+
+    public bool PreferSystemCore { get; set; }
+
+    public int MaxKeepVersions { get; set; } = DefaultMaxKeepVersions;
 }
 
-internal sealed record InstalledCoreEntry(string Version, string Sha256, DateTimeOffset InstalledAtUtc);
+internal sealed class SheathSettingsDto
+{
+    public int SchemaVersion { get; set; } = SheathJsonContext.SupportedSchemaVersion;
 
-internal sealed class CoreManifestDto
+    public string DefaultCore { get; set; } = SheathPaths.DefaultCoreId;
+
+    [JsonPropertyName("github_mirror_url")]
+    public string? GitHubMirrorUrl { get; set; }
+
+    [JsonObjectCreationHandling(JsonObjectCreationHandling.Populate)]
+    public Dictionary<string, CoreSettingsDto> Cores { get; }
+        = new(StringComparer.OrdinalIgnoreCase);
+}
+
+internal sealed record InstalledCoreEntry(
+    string Version,
+    string Sha256,
+    DateTimeOffset InstalledAtUtc,
+    Dictionary<string, string>? CompanionSha256 = null
+);
+
+internal sealed class ChannelManifestDto
 {
     public string? CurrentVersion { get; set; }
     public string? PreviousVersion { get; set; }
     public string? PendingVersion { get; set; }
 
-    public Dictionary<string, InstalledCoreEntry> Versions { get; set; }
+    [JsonObjectCreationHandling(JsonObjectCreationHandling.Populate)]
+    public Dictionary<string, InstalledCoreEntry> Versions { get; }
         = new(StringComparer.OrdinalIgnoreCase);
+}
+
+internal sealed class CoreManifestDto
+{
+    public int SchemaVersion { get; set; } = SheathJsonContext.SupportedSchemaVersion;
+    public CoreChannel ActiveChannel { get; set; } = CoreChannel.Stable;
+    public ChannelManifestDto Stable { get; set; } = new();
+    public ChannelManifestDto Unstable { get; set; } = new();
+
+    public ChannelManifestDto GetChannel(CoreChannel channel) =>
+        channel switch
+        {
+            CoreChannel.Stable => Stable,
+            CoreChannel.Unstable => Unstable,
+            _ => throw new ArgumentOutOfRangeException(nameof(channel), channel, null)
+        };
 }
 
 internal sealed record GitHubAssetDto(
@@ -30,6 +69,9 @@ internal sealed record GitHubAssetDto(
 internal sealed record GitHubReleaseDto(
     string TagName,
     string? Body,
+    bool Prerelease,
+    bool Draft,
+    DateTimeOffset? PublishedAt,
     IReadOnlyList<GitHubAssetDto> Assets
 );
 
@@ -37,9 +79,16 @@ internal sealed record GitHubReleaseDto(
     AllowDuplicateProperties = false,
     PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower,
     WriteIndented = true,
-    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    RespectNullableAnnotations = true
 )]
 [JsonSerializable(typeof(SheathSettingsDto))]
+[JsonSerializable(typeof(CoreSettingsDto))]
+[JsonSerializable(typeof(Dictionary<string, CoreSettingsDto>))]
 [JsonSerializable(typeof(CoreManifestDto))]
 [JsonSerializable(typeof(GitHubReleaseDto))]
-internal sealed partial class SheathJsonContext : JsonSerializerContext;
+[JsonSerializable(typeof(GitHubReleaseDto[]))]
+internal sealed partial class SheathJsonContext : JsonSerializerContext
+{
+    internal const int SupportedSchemaVersion = 1;
+}

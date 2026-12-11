@@ -1,6 +1,8 @@
 using System.CommandLine;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using Sheath.Cli;
+using Sheath.Core;
 
 [assembly: DisableRuntimeMarshalling]
 
@@ -9,20 +11,89 @@ namespace Sheath;
 internal static class Program
 {
     private static async Task<int> Main(string[] args) =>
-        await BuildRootCommand().Parse(args).InvokeAsync();
+        await RunAsync(args);
 
-    internal static RootCommand BuildRootCommand()
+    internal static async Task<int> RunAsync(
+        string[] args,
+        CliOutput? output = null,
+        SheathPaths? paths = null,
+        InvocationConfiguration? invocationConfig = null,
+        CancellationToken ct = default)
     {
-        var rootCommand =
-            new RootCommand("shealth - A cross-platform tool for managing the sing-box kernel and services");
+        var resolvedOutput = output ?? new CliOutput();
+        var resolvedPaths = paths ?? new SheathPaths();
+        var rootCommand = BuildRootCommand(resolvedOutput, resolvedPaths, out _);
+        var parseResult = rootCommand.Parse(args);
 
-        rootCommand.SetAction((_, _) =>
+        InvocationConfiguration effectiveConfig = invocationConfig is null
+            ? new InvocationConfiguration { EnableDefaultExceptionHandler = false }
+            : new InvocationConfiguration
             {
-                var output = new CliOutput();
-                output.WriteInfo("using --help to view available commands");
-                return Task.FromResult(ExitCodes.Success);
-            }
-        );
+                Output = invocationConfig.Output,
+                Error = invocationConfig.Error,
+                ProcessTerminationTimeout = invocationConfig.ProcessTerminationTimeout,
+                EnableDefaultExceptionHandler = false,
+            };
+
+        try
+        {
+            int exitCode = await parseResult.InvokeAsync(effectiveConfig, ct);
+            return parseResult.Errors.Count > 0 ? ExitCodes.InvalidArguments : exitCode;
+        }
+        catch (CliCommandException ex)
+        {
+            resolvedOutput.WriteError(ex.Message, ex.Hint);
+            return ex.ExitCode;
+        }
+        catch (OperationCanceledException)
+        {
+            resolvedOutput.WriteWarning("Operation cancelled.");
+            return ExitCodes.GeneralError;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or JsonException)
+        {
+            resolvedOutput.WriteError(ex.Message);
+            return ExitCodes.GeneralError;
+        }
+    }
+
+    internal static RootCommand BuildRootCommand() =>
+        BuildRootCommand(new CliOutput(), new SheathPaths(), out _);
+
+    internal static RootCommand BuildRootCommand(
+        CliOutput output,
+        SheathPaths paths,
+        out Option<bool> yesOption)
+    {
+        yesOption = new Option<bool>("--yes", "-y")
+        {
+            Description = "Automatically confirm interactive prompts",
+            Recursive = true
+        };
+
+        var rootCommand = new RootCommand(
+            "sheath - A cross-platform tool for managing sing-box cores and services")
+        {
+            yesOption,
+            CoreCommand.Build(paths, output, yesOption)
+        };
+
+        rootCommand.SetAction(async (_, ct) =>
+        {
+            var settings = await new SettingsStore(paths).LoadAsync(ct);
+            var mirrorDisplay = string.IsNullOrWhiteSpace(settings.GitHubMirrorUrl)
+                ? "direct (github.com)"
+                : settings.GitHubMirrorUrl;
+            var modeDisplay = SettingsStore.GetPreferSystemCore(settings)
+                ? "system (PATH)"
+                : "managed";
+
+            output.WriteInfo("sheath - sing-box core and service manager");
+            output.WriteInfo($"Core mode : {modeDisplay}");
+            output.WriteInfo($"Mirror    : {mirrorDisplay}");
+            output.WriteInfo("Use --help to view available commands.");
+            return ExitCodes.Success;
+        });
 
         return rootCommand;
     }

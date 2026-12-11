@@ -3,9 +3,8 @@ using System.Text.Json;
 namespace Sheath.Core;
 
 /// <summary>
-/// Manage global settings.json
+/// Manages global settings stored in settings.json.
 /// </summary>
-/// <param name="paths"></param>
 internal sealed class SettingsStore(SheathPaths paths)
 {
     public async Task<SheathSettingsDto> LoadAsync(CancellationToken ct = default)
@@ -16,29 +15,110 @@ internal sealed class SettingsStore(SheathPaths paths)
         }
 
         await using var stream = File.OpenRead(paths.SettingsFilePath);
-        return await JsonSerializer.DeserializeAsync(
-            stream, SheathJsonContext.Default.SheathSettingsDto, ct
-        ) ?? new SheathSettingsDto();
+        var settings = await JsonSerializer.DeserializeAsync(
+            stream,
+            SheathJsonContext.Default.SheathSettingsDto,
+            ct) ?? throw new InvalidDataException("Settings file cannot be null.");
+
+        if (settings.SchemaVersion != SheathJsonContext.SupportedSchemaVersion)
+        {
+            throw new InvalidDataException(
+                $"Unsupported settings schema version {settings.SchemaVersion}. Expected {SheathJsonContext.SupportedSchemaVersion}.");
+        }
+
+        foreach ((string coreId, CoreSettingsDto coreSettings) in settings.Cores)
+        {
+            if (coreSettings.MaxKeepVersions < 0)
+            {
+                throw new InvalidDataException(
+                    $"Invalid max_keep_versions {coreSettings.MaxKeepVersions} for core '{coreId}'. Value must be non-negative.");
+            }
+        }
+
+        return settings;
     }
 
-    public async Task<string> SetMirrorAsync(string rawUrl, CancellationToken ct = default)
-    {
-        string normalizedUrl = ValidateAndNormalizeMirrorUrl(rawUrl);
-        SheathSettingsDto settings = await LoadAsync(ct);
-        settings.GitHubMirrorUrl = normalizedUrl;
-        await StoreHelper.SaveJsonAsync(
-            paths.SettingsFilePath, settings, SheathJsonContext.Default.SheathSettingsDto, ct
-        );
-        return normalizedUrl;
-    }
+    public static bool GetPreferSystemCore(
+        SheathSettingsDto settings,
+        string coreId = SheathPaths.DefaultCoreId) =>
+        settings.Cores.TryGetValue(coreId, out CoreSettingsDto? coreSettings)
+        && coreSettings.PreferSystemCore;
 
-    public async Task ClearMirrorAsync(CancellationToken ct = default)
+    public static int GetMaxKeepVersions(
+        SheathSettingsDto settings,
+        string coreId = SheathPaths.DefaultCoreId) =>
+        settings.Cores.TryGetValue(coreId, out CoreSettingsDto? coreSettings)
+            ? coreSettings.MaxKeepVersions
+            : CoreSettingsDto.DefaultMaxKeepVersions;
+
+    public async Task<SheathSettingsDto> EnsureCoreInitializedAsync(
+        string coreId = SheathPaths.DefaultCoreId,
+        CancellationToken ct = default)
     {
         var settings = await LoadAsync(ct);
-        settings.GitHubMirrorUrl = null;
+        if (settings.Cores.TryAdd(coreId, new CoreSettingsDto()))
+        {
+            await StoreHelper.SaveJsonAsync(
+                paths.SettingsFilePath,
+                settings,
+                SheathJsonContext.Default.SheathSettingsDto,
+                ct);
+        }
+
+        return settings;
+    }
+
+    public Task SetPreferSystemCoreAsync(
+        bool preferSystemCore,
+        string coreId = SheathPaths.DefaultCoreId,
+        CancellationToken ct = default) =>
+        UpdateAsync(settings =>
+        {
+            if (!settings.Cores.TryGetValue(coreId, out CoreSettingsDto? coreSettings))
+            {
+                coreSettings = new CoreSettingsDto();
+                settings.Cores[coreId] = coreSettings;
+            }
+
+            coreSettings.PreferSystemCore = preferSystemCore;
+        }, ct);
+
+    private async Task UpdateAsync(Action<SheathSettingsDto> mutate, CancellationToken ct)
+    {
+        var settings = await LoadAsync(ct);
+        mutate(settings);
         await StoreHelper.SaveJsonAsync(
-            paths.SettingsFilePath, settings, SheathJsonContext.Default.SheathSettingsDto, ct
-        );
+            paths.SettingsFilePath,
+            settings,
+            SheathJsonContext.Default.SheathSettingsDto,
+            ct);
+    }
+
+    public static string? ResolveEffectiveMirrorUrl(
+        string? cliMirror,
+        bool noMirror,
+        SheathSettingsDto settings)
+    {
+        if (noMirror && !string.IsNullOrWhiteSpace(cliMirror))
+        {
+            throw new ArgumentException(
+                "Cannot specify both '--mirror' and '--no-mirror'.",
+                nameof(cliMirror));
+        }
+
+        if (noMirror)
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(cliMirror))
+        {
+            return ValidateAndNormalizeMirrorUrl(cliMirror);
+        }
+
+        return string.IsNullOrWhiteSpace(settings.GitHubMirrorUrl)
+            ? null
+            : ValidateAndNormalizeMirrorUrl(settings.GitHubMirrorUrl);
     }
 
     /// <summary>
@@ -46,9 +126,6 @@ internal sealed class SettingsStore(SheathPaths paths)
     /// on the github.com domain; api.github.com remains
     /// directly accessible.
     /// </summary>
-    /// <param name="originalUrl"></param>
-    /// <param name="mirrorBaseUrl"></param>
-    /// <returns></returns>
     public static string RewriteGitHubDownloadUrl(string originalUrl, string? mirrorBaseUrl)
     {
         if (string.IsNullOrWhiteSpace(mirrorBaseUrl))
@@ -78,7 +155,8 @@ internal sealed class SettingsStore(SheathPaths paths)
             || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
         )
         {
-            throw new ArgumentException($"The mirror url must be either 'http://' or 'https://' : '{rawUrl}'",
+            throw new ArgumentException(
+                $"The mirror url must be a valid 'http://' or 'https://' URL: '{rawUrl}'",
                 nameof(rawUrl));
         }
 

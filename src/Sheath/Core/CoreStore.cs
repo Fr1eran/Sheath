@@ -5,150 +5,428 @@ namespace Sheath.Core;
 internal enum CoreApplyOutcome
 {
     Activated,
-    StageDueToFileLock
+    StageDueToFileLock,
 }
 
-internal sealed class CoreStore(SheathPaths paths)
+internal sealed class CoreStore(SheathPaths paths, string coreId = SheathPaths.DefaultCoreId)
 {
+    private string ManifestPath => paths.GetCoreManifestPath(coreId);
+
     public async Task<CoreManifestDto> LoadManifestAsync(CancellationToken ct = default)
     {
-        if (!File.Exists(paths.CoresManifestPath))
+        if (!File.Exists(ManifestPath))
         {
             return new CoreManifestDto();
         }
 
-        await using var stream = File.OpenRead(paths.CoresManifestPath);
-        return await JsonSerializer.DeserializeAsync(
+        await using var stream = File.OpenRead(ManifestPath);
+        var manifest = await JsonSerializer.DeserializeAsync(
             stream,
             SheathJsonContext.Default.CoreManifestDto,
             ct
-        ) ?? new CoreManifestDto();
+        ) ?? throw new InvalidDataException("Core manifest file cannot be null.");
+
+        if (manifest.SchemaVersion != SheathJsonContext.SupportedSchemaVersion)
+        {
+            throw new InvalidDataException(
+                $"Unsupported core manifest schema version {manifest.SchemaVersion}. Expected {SheathJsonContext.SupportedSchemaVersion}."
+            );
+        }
+
+        return manifest;
     }
 
-    public async Task RegisterInstalledAsync(string version, string sha256, CancellationToken ct)
+    public async Task RegisterInstalledAsync(
+        CoreChannel channel,
+        string version,
+        string sha256,
+        Dictionary<string, string>? companionSha256 = null,
+        CancellationToken ct = default
+    )
     {
         var manifest = await LoadManifestAsync(ct);
-        manifest.Versions[version] = new InstalledCoreEntry(version, sha256, DateTimeOffset.UtcNow);
-        await StoreHelper.SaveJsonAsync(
-            paths.CoresManifestPath, manifest, SheathJsonContext.Default.CoreManifestDto, ct
+        var channelManifest = manifest.GetChannel(channel);
+        channelManifest.Versions[version] = new InstalledCoreEntry(
+            version,
+            sha256,
+            DateTimeOffset.UtcNow,
+            companionSha256 is { Count: > 0 } ? companionSha256 : null
         );
+        await SaveManifestAsync(manifest, ct);
+    }
+
+    internal static async Task<Dictionary<string, string>?> ComputeCompanionLibraryHashesAsync(
+        string versionDir,
+        CancellationToken ct = default
+    )
+    {
+        Dictionary<string, string>? hashes = null;
+        foreach (var filePath in Directory.EnumerateFiles(versionDir, "*", SearchOption.AllDirectories))
+        {
+            if (!IsDynamicLibrary(filePath))
+            {
+                continue;
+            }
+
+            var relativePath = Path.GetRelativePath(versionDir, filePath).Replace('\\', '/');
+            hashes ??= new Dictionary<string, string>(StringComparer.Ordinal);
+            hashes[relativePath] = await CoreInspector.ComputeSha256Async(filePath, ct);
+        }
+
+        return hashes;
     }
 
     /// <summary>
-    /// Switch the installed version to the currently active version,
-    /// meanwhile retain the old version under "PreviousVersion"
-    /// for downgrading. If the core is locked by running process on
-    /// Windows, it will be automatically sustained under "PendingVersion"
+    /// Switch the installed version in <paramref name="channel"/> to the currently active version,
+    /// retaining the old version under <see cref="ChannelManifestDto.PreviousVersion"/>
+    /// for downgrading.
     /// </summary>
-    /// <param name="version"></param>
-    /// <param name="ct"></param>
-    /// <returns></returns>
-    public async Task<CoreApplyOutcome> ActivateAsync(string version, CancellationToken ct = default)
+    public async Task<CoreApplyOutcome> ActivateAsync(
+        CoreChannel channel,
+        string version,
+        bool switchActiveChannel = false,
+        CancellationToken ct = default
+    )
     {
         var manifest = await LoadManifestAsync(ct);
-        var sourceBinary = await EnsureVersionIntegrityAsync(manifest, version, ct);
+        var channelManifest = manifest.GetChannel(channel);
+        _ = await EnsureVersionIntegrityAsync(channel, channelManifest, version, ct);
 
-        if (!StoreHelper.TryCopyReplace(sourceBinary, paths.CurrentCoreBinaryPath))
+        var linkPath = paths.GetChannelCurrentDir(channel, coreId);
+        var targetDir = paths.GetChannelVersionDir(channel, version, coreId);
+        DirectoryLink.ReplaceLink(linkPath, targetDir);
+
+        bool isFirstInstall =
+            string.IsNullOrWhiteSpace(manifest.Stable.CurrentVersion)
+            && string.IsNullOrWhiteSpace(manifest.Unstable.CurrentVersion);
+
+        if (
+            !string.IsNullOrWhiteSpace(channelManifest.CurrentVersion)
+            && !channelManifest.CurrentVersion.Equals(version, StringComparison.OrdinalIgnoreCase)
+        )
         {
-            manifest.PendingVersion = version;
-            await StoreHelper.SaveJsonAsync(
-                paths.CoresManifestPath, manifest, SheathJsonContext.Default.CoreManifestDto, ct
-            );
-            return CoreApplyOutcome.StageDueToFileLock;
+            channelManifest.PreviousVersion = channelManifest.CurrentVersion;
         }
 
-        if (!string.IsNullOrWhiteSpace(manifest.CurrentVersion)
-            && !manifest.CurrentVersion.Equals(version, StringComparison.OrdinalIgnoreCase))
+        channelManifest.CurrentVersion = version;
+        if (string.Equals(channelManifest.PendingVersion, version, StringComparison.OrdinalIgnoreCase))
         {
-            manifest.PreviousVersion = manifest.CurrentVersion;
+            channelManifest.PendingVersion = null;
         }
 
-        manifest.CurrentVersion = version;
-        manifest.PendingVersion = null;
+        if (switchActiveChannel || isFirstInstall)
+        {
+            manifest.ActiveChannel = channel;
+        }
 
-        await StoreHelper.SaveJsonAsync(
-            paths.CoresManifestPath, manifest, SheathJsonContext.Default.CoreManifestDto, ct
-        );
+        await SaveManifestAsync(manifest, ct);
         return CoreApplyOutcome.Activated;
     }
 
     /// <summary>
-    /// If user chooses not to replace the version
-    /// during an upgrade, it is marked as "PendingVersion"
-    /// and will be automatically upgraded the next time
-    /// the application is launched.
+    /// Mark <paramref name="version"/> in <paramref name="channel"/> as pending
+    /// so it will be applied before the next user-mode launch or service pin.
     /// </summary>
-    /// <param name="version"></param>
-    /// <param name="ct"></param>
-    public async Task StagePendingAsync(string version, CancellationToken ct = default)
-    {
-        CoreManifestDto manifest = await LoadManifestAsync(ct);
-        await EnsureVersionIntegrityAsync(manifest, version, ct);
-        manifest.PendingVersion = version;
-        await StoreHelper.SaveJsonAsync(
-            paths.CoresManifestPath, manifest, SheathJsonContext.Default.CoreManifestDto, ct
-        );
-    }
-
-    /// <summary>
-    /// Check for any pending upgrades. If found,
-    /// automatically replace the current version
-    /// before startup and back up the old version
-    /// </summary>
-    /// <param name="ct"></param>
-    /// <returns></returns>
-    public async Task<string?> ApplyPendingIfAnyAsync(CancellationToken ct = default)
-    {
-        var manifest = await LoadManifestAsync(ct);
-        if (string.IsNullOrWhiteSpace(manifest.PendingVersion))
-        {
-            return null;
-        }
-
-        var pending = manifest.PendingVersion;
-        var outcome = await ActivateAsync(pending, ct);
-        return outcome == CoreApplyOutcome.Activated ? pending : null;
-    }
-
-    public async Task<(string RestoredVersion, CoreApplyOutcome Outcome)> DowngradeAsync(
-        CancellationToken ct = default
-    )
-    {
-        var manifest = await LoadManifestAsync(ct);
-        if (string.IsNullOrWhiteSpace(manifest.PreviousVersion))
-        {
-            throw new InvalidOperationException("There is no record of a previous version to roll back to");
-        }
-
-        var previous = manifest.PreviousVersion;
-        var outcome = await ActivateAsync(previous, ct);
-        return (previous, outcome);
-    }
-
-    public async Task<string> EnsureVersionIntegrityAsync(
-        CoreManifestDto manifest,
+    public async Task StagePendingAsync(
+        CoreChannel channel,
         string version,
         CancellationToken ct = default
     )
     {
-        if (!manifest.Versions.TryGetValue(version, out var entry))
+        var manifest = await LoadManifestAsync(ct);
+        var channelManifest = manifest.GetChannel(channel);
+        _ = await EnsureVersionIntegrityAsync(channel, channelManifest, version, ct);
+        channelManifest.PendingVersion = version;
+        await SaveManifestAsync(manifest, ct);
+    }
+
+    /// <summary>
+    /// Apply any pending upgrade for <paramref name="channel"/>.
+    /// If the pending entry is missing or corrupt, safely clears <see cref="ChannelManifestDto.PendingVersion"/>
+    /// and returns a warning instead of throwing.
+    /// </summary>
+    public async Task<(string? AppliedVersion, string? Warning)> ApplyPendingIfAnyAsync(
+        CoreChannel channel,
+        CancellationToken ct = default
+    )
+    {
+        var manifest = await LoadManifestAsync(ct);
+        var channelManifest = manifest.GetChannel(channel);
+        if (string.IsNullOrWhiteSpace(channelManifest.PendingVersion))
         {
-            throw new KeyNotFoundException($"Version {version} is not recorded in the local cache");
+            return (null, null);
         }
 
-        var binaryPath = paths.GetCoreVersionBinaryPath(version);
-        if (!File.Exists(binaryPath))
+        var pending = channelManifest.PendingVersion;
+        try
         {
-            throw new FileNotFoundException($"Missing core file: {binaryPath}", binaryPath);
+            CoreApplyOutcome outcome = await ActivateAsync(channel, pending, ct: ct);
+            return outcome == CoreApplyOutcome.Activated ? (pending, null) : (null, null);
+        }
+        catch (Exception ex)
+            when (ex
+                      is KeyNotFoundException
+                      or FileNotFoundException
+                      or DirectoryNotFoundException
+                      or InvalidDataException)
+        {
+            channelManifest.PendingVersion = null;
+            await SaveManifestAsync(manifest, ct);
+            return (null, $"Cleared invalid pending version '{pending}': {ex.Message}");
+        }
+    }
+
+    public async Task<(string RestoredVersion, CoreApplyOutcome Outcome)> DowngradeAsync(
+        CoreChannel channel,
+        CancellationToken ct = default
+    )
+    {
+        var manifest = await LoadManifestAsync(ct);
+        var channelManifest = manifest.GetChannel(channel);
+        if (string.IsNullOrWhiteSpace(channelManifest.PreviousVersion))
+        {
+            throw new InvalidOperationException(
+                "There is no record of a previous version to roll back to"
+            );
         }
 
+        var previous = channelManifest.PreviousVersion;
+        var outcome = await ActivateAsync(channel, previous, ct: ct);
+        return (previous, outcome);
+    }
+
+    public async Task<IReadOnlyList<string>> PruneChannelAsync(
+        CoreChannel channel,
+        int maxKeep = 5,
+        CancellationToken ct = default
+    )
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(maxKeep);
+
+        var manifest = await LoadManifestAsync(ct);
+        var channelManifest = manifest.GetChannel(channel);
+
+        var protectedVersions = BuildProtectedSet(
+            channelManifest.CurrentVersion,
+            channelManifest.PreviousVersion,
+            channelManifest.PendingVersion
+        );
+
+        var protectedCount = channelManifest.Versions.Count(kv =>
+            IsProtected(kv, protectedVersions)
+        );
+        var keepUnprotected = Math.Max(0, maxKeep - protectedCount);
+
+        List<KeyValuePair<string, InstalledCoreEntry>> excess =
+        [
+            .. channelManifest
+                .Versions.Where(kv => !IsProtected(kv, protectedVersions))
+                .OrderByDescending(kv => kv.Value.InstalledAtUtc)
+                .Skip(keepUnprotected),
+        ];
+
+        List<string> removed = RemoveEntries(channel, channelManifest, excess);
+        if (removed.Count > 0)
+        {
+            await SaveManifestAsync(manifest, ct);
+        }
+
+        return removed;
+    }
+
+    public async Task<IReadOnlyList<string>> CleanupChannelAsync(
+        CoreChannel channel,
+        bool dryRun = false,
+        CancellationToken ct = default
+    )
+    {
+        var manifest = await LoadManifestAsync(ct);
+        var channelManifest = manifest.GetChannel(channel);
+
+        var protectedVersions = BuildProtectedSet(
+            channelManifest.CurrentVersion,
+            channelManifest.PendingVersion
+        );
+
+        List<KeyValuePair<string, InstalledCoreEntry>> targets =
+        [
+            .. channelManifest.Versions.Where(kv => !IsProtected(kv, protectedVersions)),
+        ];
+
+        if (dryRun)
+        {
+            return [.. targets.Select(kv => kv.Value.Version)];
+        }
+
+        bool hadPrevious = channelManifest.PreviousVersion is not null;
+        channelManifest.PreviousVersion = null;
+
+        List<string> removed = RemoveEntries(channel, channelManifest, targets);
+        if (removed.Count > 0 || hadPrevious)
+        {
+            await SaveManifestAsync(manifest, ct);
+        }
+
+        return removed;
+    }
+
+    public static CoreChannel? FindChannelForVersion(CoreManifestDto manifest, string version)
+    {
+        var otherChannel =
+            manifest.ActiveChannel == CoreChannel.Stable
+                ? CoreChannel.Unstable
+                : CoreChannel.Stable;
+
+        if (manifest.GetChannel(manifest.ActiveChannel).Versions.ContainsKey(version))
+        {
+            return manifest.ActiveChannel;
+        }
+
+        return manifest.GetChannel(otherChannel).Versions.ContainsKey(version)
+            ? otherChannel
+            : null;
+    }
+
+    public async Task<string> EnsureVersionIntegrityAsync(
+        CoreChannel channel,
+        ChannelManifestDto channelManifest,
+        string version,
+        CancellationToken ct = default
+    )
+    {
+        if (!channelManifest.Versions.TryGetValue(version, out InstalledCoreEntry? entry))
+        {
+            throw new KeyNotFoundException(
+                $"Version {version} is not recorded in channel {SheathPaths.GetChannelFolderName(channel)}"
+            );
+        }
+
+        var binaryPath = paths.GetChannelVersionBinaryPath(channel, entry.Version, coreId);
         var actualSha = await CoreInspector.ComputeSha256Async(binaryPath, ct);
         if (!actualSha.Equals(entry.Sha256, StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidDataException(
-                $"Version {version} SHA-256 checksum error. record: {entry.Sha256} actual: {actualSha}");
+                $"Version {entry.Version} SHA-256 checksum error. record: {entry.Sha256} actual: {actualSha}"
+            );
+        }
+
+        if (entry.CompanionSha256 is { Count: > 0 } companions)
+        {
+            var versionDir = paths.GetChannelVersionDir(channel, entry.Version, coreId);
+            foreach (var (relativePath, expectedSha) in companions)
+            {
+                var companionPath = ResolveCompanionPath(versionDir, relativePath);
+                var actualCompanionSha = await CoreInspector.ComputeSha256Async(companionPath, ct);
+                if (!actualCompanionSha.Equals(expectedSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidDataException(
+                        $"Companion library '{relativePath}' for version {entry.Version} SHA-256 checksum error. record: {expectedSha} actual: {actualCompanionSha}"
+                    );
+                }
+            }
         }
 
         return binaryPath;
+    }
+
+    private Task SaveManifestAsync(CoreManifestDto manifest, CancellationToken ct) =>
+        StoreHelper.SaveJsonAsync(
+            ManifestPath,
+            manifest,
+            SheathJsonContext.Default.CoreManifestDto,
+            ct
+        );
+
+    private List<string> RemoveEntries(
+        CoreChannel channel,
+        ChannelManifestDto channelManifest,
+        List<KeyValuePair<string, InstalledCoreEntry>> entries
+    )
+    {
+        var removed = new List<string>(entries.Count);
+        foreach (var (key, entry) in entries)
+        {
+            var versionDir = paths.GetChannelVersionDir(channel, entry.Version, coreId);
+            if (!TryDeleteDirectory(versionDir))
+            {
+                continue;
+            }
+
+            channelManifest.Versions.Remove(key);
+            removed.Add(entry.Version);
+        }
+
+        return removed;
+    }
+
+    private static bool TryDeleteDirectory(string path)
+    {
+        try
+        {
+            Directory.Delete(path, recursive: true);
+            return true;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static HashSet<string> BuildProtectedSet(params string?[] versions)
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var version in versions)
+        {
+            if (!string.IsNullOrWhiteSpace(version))
+            {
+                set.Add(version);
+            }
+        }
+
+        return set;
+    }
+
+    private static bool IsProtected(
+        KeyValuePair<string, InstalledCoreEntry> entry,
+        HashSet<string> protectedVersions
+    ) => protectedVersions.Contains(entry.Key) || protectedVersions.Contains(entry.Value.Version);
+
+    private static bool IsDynamicLibrary(string filePath)
+    {
+        var ext = Path.GetExtension(filePath);
+        return ext.Equals(".so", StringComparison.OrdinalIgnoreCase)
+               || ext.Equals(".dll", StringComparison.OrdinalIgnoreCase)
+               || ext.Equals(".dylib", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string ResolveCompanionPath(string versionDir, string relativePath)
+    {
+        if (string.IsNullOrWhiteSpace(relativePath) || Path.IsPathRooted(relativePath))
+        {
+            throw new InvalidDataException($"Invalid companion library path '{relativePath}'.");
+        }
+
+        var normalizedRelative = relativePath.Replace('\\', Path.DirectorySeparatorChar);
+        var baseDir =
+            Path.TrimEndingDirectorySeparator(Path.GetFullPath(versionDir))
+            + Path.DirectorySeparatorChar;
+        var fullPath = Path.GetFullPath(normalizedRelative, baseDir);
+
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        if (!fullPath.StartsWith(baseDir, comparison) || fullPath.Length == baseDir.Length)
+        {
+            throw new InvalidDataException(
+                $"Companion library path '{relativePath}' escapes version directory."
+            );
+        }
+
+        return fullPath;
     }
 }

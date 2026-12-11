@@ -1,16 +1,34 @@
+using System.CommandLine;
 using Sheath.Cli;
+using Sheath.Core;
 
 namespace Sheath.Tests;
 
-public class CliInfrastructureTests
+public sealed class CliInfrastructureTests : IDisposable
 {
+    private readonly string _tempRoot;
+
+    public CliInfrastructureTests()
+    {
+        _tempRoot = Path.Combine(Path.GetTempPath(), $"sheath-cli-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempRoot);
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_tempRoot))
+        {
+            Directory.Delete(_tempRoot, true);
+        }
+    }
+
     [Fact]
     public void CliOutput_RoutesStreamsCorrectly()
     {
         using var stdout = new StringWriter();
         using var stderr = new StringWriter();
 
-        var output = new CliOutput(stdout, stderr);
+        var output = new CliOutput(stdout, stderr, isInputRedirected: true);
 
         output.WriteSuccess("success");
         output.WriteWarning("warn");
@@ -31,6 +49,7 @@ public class CliInfrastructureTests
         Assert.DoesNotContain("\u001b[", errText);
 
         Assert.False(output.IsInteractive);
+        Assert.False(output.CanPrompt);
     }
 
     [Fact]
@@ -38,7 +57,7 @@ public class CliInfrastructureTests
     {
         using var stdout = new StringWriter();
         using var stderr = new StringWriter();
-        var output = new CliOutput(stdout, stderr);
+        var output = new CliOutput(stdout, stderr, isInputRedirected: true);
 
         output.WriteSuccess("listening on [::1]:8080");
         output.WriteError("bad [tag] value");
@@ -48,10 +67,248 @@ public class CliInfrastructureTests
     }
 
     [Fact]
+    public async Task CliOutput_Prompts_WhenCannotPrompt_ThrowExitCode2WithHint()
+    {
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        var output = new CliOutput(stdout, stderr, isInputRedirected: true);
+        var ct = TestContext.Current.CancellationToken;
+
+        var selectEx = await Assert.ThrowsAsync<CliCommandException>(() =>
+            output.PromptSelectAsync(
+                "Pick profile",
+                ["a", "b"],
+                "Pass --profile <name>.",
+                ct: ct));
+        Assert.Equal(ExitCodes.InvalidArguments, selectEx.ExitCode);
+        Assert.Equal("Pass --profile <name>.", selectEx.Hint);
+
+        var confirmEx = await Assert.ThrowsAsync<CliCommandException>(() =>
+            output.PromptConfirmAsync(
+                "Clean cache?",
+                assumeYes: false,
+                "Pass --yes to confirm.",
+                ct: ct));
+        Assert.Equal(ExitCodes.InvalidArguments, confirmEx.ExitCode);
+        Assert.Equal("Pass --yes to confirm.", confirmEx.Hint);
+    }
+
+    [Fact]
+    public async Task CliOutput_PromptConfirmAsync_WithAssumeYes_ReturnsTrueWithoutPrompting()
+    {
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        var output = new CliOutput(stdout, stderr, isInputRedirected: true);
+
+        bool confirmed = await output.PromptConfirmAsync(
+            "Delete history?",
+            assumeYes: true,
+            "Pass --yes to confirm.",
+            ct: TestContext.Current.CancellationToken);
+
+        Assert.True(confirmed);
+    }
+
+    [Fact]
+    public async Task CliOutput_RunStatusAndProgress_FallbackToPlainLinesInNonTty()
+    {
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        var output = new CliOutput(stdout, stderr, isInputRedirected: true);
+        var ct = TestContext.Current.CancellationToken;
+
+        int result = await output.RunStatusAsync(
+            "Querying releases...",
+            (_, _) => Task.FromResult(42),
+            ct);
+
+        await output.RunProgressAsync(
+            "Downloading archive...",
+            (progress, _) =>
+            {
+                progress.Report((50, 100));
+                return Task.CompletedTask;
+            },
+            ct);
+
+        Assert.Equal(42, result);
+        string outText = stdout.ToString();
+        Assert.Contains("Querying releases...", outText);
+        Assert.Contains("Downloading archive...", outText);
+    }
+
+    [Fact]
+    public async Task CliOutput_RunStatusAsync_EmitsInitialAndUpdatedMessagesInNonTty()
+    {
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        var output = new CliOutput(stdout, stderr, isInputRedirected: true);
+        var ct = TestContext.Current.CancellationToken;
+        CancellationToken forwardedToken = default;
+
+        await output.RunStatusAsync(
+            "Step 1: Fetching [tag]...",
+            (update, token) =>
+            {
+                forwardedToken = token;
+                update("Step 2: Verifying...");
+                update("Step 2: Verifying...");
+                update(string.Empty);
+                update("Step 3: Done");
+                return Task.CompletedTask;
+            },
+            ct);
+
+        Assert.Equal(ct, forwardedToken);
+        Assert.Empty(stderr.ToString());
+
+        string[] lines = stdout.ToString()
+            .TrimEnd('\r', '\n')
+            .Split(["\r\n", "\n"], StringSplitOptions.None);
+
+        Assert.Equal(
+            [
+                "Step 1: Fetching [tag]...",
+                "Step 2: Verifying...",
+                "Step 2: Verifying...",
+                "",
+                "Step 3: Done"
+            ],
+            lines);
+    }
+
+    [Fact]
     public void BuildRootCommand_ParsesEmptyArgsWithoutErrors()
     {
         var parseResult = Program.BuildRootCommand().Parse([]);
 
         Assert.Empty(parseResult.Errors);
+    }
+
+    [Fact]
+    public async Task Program_RunAsync_BareCommand_PrintsSummaryAndReturnsZero()
+    {
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        var output = new CliOutput(stdout, stderr, isInputRedirected: true);
+        var paths = new SheathPaths(
+            dataRoot: Path.Combine(_tempRoot, "data"),
+            configRoot: Path.Combine(_tempRoot, "config"));
+
+        int exitCode = await Program.RunAsync(
+            [],
+            output,
+            paths,
+            new InvocationConfiguration { Output = stdout, Error = stderr },
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(ExitCodes.Success, exitCode);
+        string text = stdout.ToString();
+        Assert.Contains("sheath - sing-box core and service manager", text);
+        Assert.Contains("Core mode : managed", text);
+        Assert.Contains("Mirror    : direct (github.com)", text);
+    }
+
+    [Fact]
+    public async Task Program_RunAsync_UnknownOption_ReturnsExitCode2()
+    {
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        var output = new CliOutput(stdout, stderr, isInputRedirected: true);
+        var paths = new SheathPaths(
+            dataRoot: Path.Combine(_tempRoot, "data"),
+            configRoot: Path.Combine(_tempRoot, "config"));
+
+        int exitCode = await Program.RunAsync(
+            ["--unknown-flag"],
+            output,
+            paths,
+            new InvocationConfiguration { Output = stdout, Error = stderr },
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(ExitCodes.InvalidArguments, exitCode);
+        Assert.False(string.IsNullOrWhiteSpace(stderr.ToString()));
+    }
+
+    [Fact]
+    public async Task Program_RunAsync_BareCommand_ShowsSystemModeWhenPreferSystemCoreSet()
+    {
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        var output = new CliOutput(stdout, stderr, isInputRedirected: true);
+        var paths = new SheathPaths(
+            dataRoot: Path.Combine(_tempRoot, "data"),
+            configRoot: Path.Combine(_tempRoot, "config"));
+
+        await new SettingsStore(paths).SetPreferSystemCoreAsync(
+            true,
+            ct: TestContext.Current.CancellationToken);
+
+        int exitCode = await Program.RunAsync(
+            [],
+            output,
+            paths,
+            new InvocationConfiguration { Output = stdout, Error = stderr },
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(ExitCodes.Success, exitCode);
+        Assert.Contains("Core mode : system (PATH)", stdout.ToString());
+    }
+
+    [Fact]
+    public async Task Program_RunAsync_InvalidSettingsSchema_ReturnsGeneralError()
+    {
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        var output = new CliOutput(stdout, stderr, isInputRedirected: true);
+        var paths = new SheathPaths(
+            dataRoot: Path.Combine(_tempRoot, "data"),
+            configRoot: Path.Combine(_tempRoot, "config"));
+
+        Directory.CreateDirectory(paths.ConfigRoot);
+        await File.WriteAllTextAsync(
+            paths.SettingsFilePath,
+            """{"schema_version": 2}""",
+            TestContext.Current.CancellationToken);
+
+        int exitCode = await Program.RunAsync(
+            [],
+            output,
+            paths,
+            new InvocationConfiguration { Output = stdout, Error = stderr },
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(ExitCodes.GeneralError, exitCode);
+        Assert.Contains("ERROR:", stderr.ToString());
+    }
+
+    [Fact]
+    public async Task Program_RunAsync_CancelledToken_WritesWarningAndReturnsGeneralError()
+    {
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        var output = new CliOutput(stdout, stderr, isInputRedirected: true);
+        var paths = new SheathPaths(
+            dataRoot: Path.Combine(_tempRoot, "data"),
+            configRoot: Path.Combine(_tempRoot, "config"));
+
+        Directory.CreateDirectory(paths.ConfigRoot);
+        await File.WriteAllTextAsync(
+            paths.SettingsFilePath,
+            """{"schema_version": 1}""",
+            TestContext.Current.CancellationToken);
+
+        using var cts = new CancellationTokenSource();
+        await cts.CancelAsync();
+
+        int exitCode = await Program.RunAsync(
+            [],
+            output,
+            paths,
+            new InvocationConfiguration { Output = stdout, Error = stderr },
+            cts.Token);
+
+        Assert.Equal(ExitCodes.GeneralError, exitCode);
+        Assert.Contains("Operation cancelled.", stderr.ToString());
     }
 }

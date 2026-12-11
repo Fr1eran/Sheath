@@ -1,21 +1,20 @@
 using Spectre.Console;
+using Spectre.Console.Rendering;
 
 namespace Sheath.Cli;
 
-internal sealed class CliOutput
+internal sealed class CliOutput(
+    TextWriter? stdout = null,
+    TextWriter? stderr = null,
+    bool? isInputRedirected = null)
 {
-    private readonly IAnsiConsole _errConsole;
-    private readonly IAnsiConsole _outConsole;
-
-    public CliOutput(TextWriter? stdout = null, TextWriter? stderr = null)
-    {
-        _outConsole = CreateConsole(stdout ?? Console.Out);
-        _errConsole = CreateConsole(stderr ?? Console.Error);
-    }
+    private readonly IAnsiConsole _errConsole = CreateConsole(stderr ?? Console.Error);
+    private readonly bool _isInputRedirected = isInputRedirected ?? Console.IsInputRedirected;
+    private readonly IAnsiConsole _outConsole = CreateConsole(stdout ?? Console.Out);
 
     public bool IsInteractive => _outConsole.Profile.Capabilities.Interactive;
 
-    public IAnsiConsole Out => _outConsole;
+    public bool CanPrompt => IsInteractive && !_isInputRedirected;
 
     private static IAnsiConsole CreateConsole(TextWriter writer) =>
         AnsiConsole.Create(new AnsiConsoleSettings { Out = new AnsiConsoleOutput(writer) });
@@ -30,7 +29,169 @@ internal sealed class CliOutput
 
     public void WriteError(string message, string? detail = null)
     {
-        string text = string.IsNullOrWhiteSpace(detail) ? message : $"{message} ({detail})";
+        var text = string.IsNullOrWhiteSpace(detail) ? message : $"{message} ({detail})";
         _errConsole.MarkupLine($"[red]ERROR:[/] {Markup.Escape(text)}");
+    }
+
+    public void WriteTable(Table table)
+    {
+        if (!IsInteractive)
+        {
+            table.Border = TableBorder.Simple;
+        }
+
+        _outConsole.Write(table);
+    }
+
+    public void WriteRenderable(IRenderable renderable) => _outConsole.Write(renderable);
+
+    public async Task<T> RunStatusAsync<T>(
+        string statusMessage,
+        Func<Action<string>, CancellationToken, Task<T>> action,
+        CancellationToken ct = default)
+    {
+        if (!IsInteractive)
+        {
+            WriteInfo(statusMessage);
+            return await action(WriteInfo, ct);
+        }
+
+        return await _outConsole.Status()
+            .StartAsync(
+                Markup.Escape(statusMessage),
+                ctx => action(msg => ctx.Status = Markup.Escape(msg), ct)
+            );
+    }
+
+    public Task RunStatusAsync(
+        string statusMessage,
+        Func<Action<string>, CancellationToken, Task> action,
+        CancellationToken ct = default) =>
+        RunStatusAsync<object?>(
+            statusMessage,
+            async (update, token) =>
+            {
+                await action(update, token);
+                return null;
+            },
+            ct
+        );
+
+    public async Task RunProgressAsync(
+        string description,
+        Func<IProgress<(long Completed, long? Total)>, CancellationToken, Task> action,
+        CancellationToken ct = default)
+    {
+        if (!IsInteractive)
+        {
+            WriteInfo(description);
+            await action(new DirectProgress<(long, long?)>(_ => { }), ct);
+            return;
+        }
+
+        await _outConsole.Progress()
+            .Columns(
+                new TaskDescriptionColumn(),
+                new ProgressBarColumn(),
+                new PercentageColumn(),
+                new DownloadedColumn(),
+                new TransferSpeedColumn(),
+                new RemainingTimeColumn()
+            )
+            .StartAsync(async ctx =>
+            {
+                var task = ctx.AddTask(Markup.Escape(description), autoStart: true);
+                task.IsIndeterminate = true;
+
+                var progress = new DirectProgress<(long Completed, long? Total)>(report =>
+                {
+                    if (report.Total is { } total and > 0)
+                    {
+                        task.IsIndeterminate = false;
+                        task.MaxValue = total;
+                        task.Value = Math.Clamp(report.Completed, 0, total);
+                    }
+                    else
+                    {
+                        task.IsIndeterminate = true;
+                    }
+                });
+
+                await action(progress, ct);
+
+                if (task is { IsIndeterminate: false, MaxValue: > 0 })
+                {
+                    task.Value = task.MaxValue;
+                }
+
+                task.StopTask();
+            });
+    }
+
+    public async Task<T> PromptSelectAsync<T>(
+        string title,
+        IReadOnlyList<T> choices,
+        string nonInteractiveHint,
+        Func<T, string>? converter = null,
+        CancellationToken ct = default) where T : notnull
+    {
+        if (choices.Count == 0)
+        {
+            throw new ArgumentException("At least one choice is required.", nameof(choices));
+        }
+
+        if (!CanPrompt)
+        {
+            throw new CliCommandException(
+                ExitCodes.InvalidArguments,
+                $"Interactive selection required: {title}",
+                nonInteractiveHint
+            );
+        }
+
+        var prompt = new SelectionPrompt<T>()
+            .Title(Markup.Escape(title))
+            .AddChoices(choices);
+
+        if (converter is not null)
+        {
+            prompt.UseConverter(item => Markup.Escape(converter(item)));
+        }
+
+        return await _outConsole.PromptAsync(prompt, ct);
+    }
+
+    public async Task<bool> PromptConfirmAsync(
+        string message,
+        bool assumeYes,
+        string nonInteractiveHint,
+        bool defaultValue = false,
+        CancellationToken ct = default)
+    {
+        if (assumeYes)
+        {
+            return true;
+        }
+
+        if (!CanPrompt)
+        {
+            throw new CliCommandException(
+                ExitCodes.InvalidArguments,
+                $"Confirmation required: {message}",
+                nonInteractiveHint
+            );
+        }
+
+        var prompt = new ConfirmationPrompt(Markup.Escape(message))
+        {
+            DefaultValue = defaultValue
+        };
+
+        return await _outConsole.PromptAsync(prompt, ct);
+    }
+
+    private sealed class DirectProgress<T>(Action<T> onReport) : IProgress<T>
+    {
+        public void Report(T value) => onReport(value);
     }
 }
