@@ -75,7 +75,8 @@ internal static class Program
             "sheath - A cross-platform tool for managing sing-box cores and services")
         {
             yesOption,
-            CoreCommand.Build(paths, output, yesOption)
+            CoreCommand.Build(paths, output, yesOption),
+            ProfileCommands.Build(paths, output, yesOption),
         };
 
         rootCommand.SetAction(async (_, ct) =>
