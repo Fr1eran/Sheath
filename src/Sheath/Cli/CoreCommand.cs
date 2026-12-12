@@ -734,31 +734,14 @@ internal static class CoreCommand
             }
             else
             {
-                LocatedCore located = new CoreLocator(paths).Locate(
-                                          manifest.ActiveChannel,
-                                          SettingsStore.GetPreferSystemCore(settings))
-                                      ?? throw new FileNotFoundException("No active sing-box core was found.");
+                ResolvedCoreBinary resolved = await new CoreBinaryResolver(paths)
+                    .ResolveAsync(settings, coreStore, manifest, verifyIntegrity: true, token);
 
-                if (located.Source == CoreSource.Managed && located.Channel is { } managedChannel)
-                {
-                    ChannelManifestDto chManifest = manifest.GetChannel(managedChannel);
-                    if (!string.IsNullOrWhiteSpace(chManifest.CurrentVersion))
-                    {
-                        await coreStore.EnsureVersionIntegrityAsync(
-                            managedChannel,
-                            chManifest,
-                            chManifest.CurrentVersion,
-                            token);
-                    }
+                sourceLabel = resolved.Source == CoreSource.Managed && resolved.Channel is { } managedChannel
+                    ? $"managed ({SheathPaths.GetChannelFolderName(managedChannel)})"
+                    : resolved.Source.ToString();
 
-                    sourceLabel = $"managed ({SheathPaths.GetChannelFolderName(managedChannel)})";
-                }
-                else
-                {
-                    sourceLabel = located.Source.ToString();
-                }
-
-                binaryPath = located.BinaryPath;
+                binaryPath = resolved.BinaryPath;
             }
 
             CoreMetadata metadata = await inspector.InspectAsync(binaryPath, token);

@@ -7,7 +7,7 @@
 | **运行时与编译** | `.NET 10 LTS` (`net10.0`, C# 14) + **NativeAOT**                                     | 开启 `PublishAot=true`、`TrimMode=full`、`EnableAotAnalyzer=true`、`EnableTrimAnalyzer=true`、`InvariantGlobalization=true`（无 `libicu` 依赖）、`TreatWarningsAsErrors=true`、`AllowUnsafeBlocks=true` 与 `[assembly: DisableRuntimeMarshalling]`   |
 | **CLI 解析层**   | `System.CommandLine` `3.0.1`                                                         | 原生兼容 AOT/裁剪；提供全局 `-y/--yes`；禁止全局 `--bin` 绕过内核发现；静态补全脚本留待 M5 之后扩展（不使用 `dotnet-suggest`）                                                                                                                       |
 | **终端渲染层**   | `Spectre.Console`（仅核心渲染）                                                      | **严禁引入 `Spectre.Console.Cli`**、`AnsiConsole.WriteException()` 与静态 `AnsiConsole.*` 全局调用；所有输出经 `CliOutput` 封装；`CanPrompt => IsInteractive && !Console.IsInputRedirected`；严禁跨阶段嵌套组件                                      |
-| **配置与序列化** | `Utf8JsonReader` + STJ 源生成                                                        | 原生 `sing-box` JSON/JSONC 配置保持只读零改写，仅用 `Utf8JsonReader` 旁路审计（`clash_api` `0.0.0.0`、越界路径与本地证书存在性）；内部清单与状态报文用 `[JsonSerializable]` + `AllowDuplicateProperties = false`                                     |
+| **配置与序列化** | STJ 源生成                                                                           | 原生 `sing-box` JSON/JSONC 配置保持只读零改写，合法性预检统一交由 `SingBoxConfigChecker`（外部 `sing-box check`）；内部清单与状态报文用 `[JsonSerializable]` + `AllowDuplicateProperties = false`                                                    |
 | **原生互操作**   | **BCL 优先** + Linux `[LibraryImport]` + **M5 按需引入 `Microsoft.Windows.CsWin32`** | M1–M4 先行交付 Linux 全链路（仅用 .NET 10 原生 BCL 与按需手写 Linux `[LibraryImport]`）；M5 接入 Windows 时再引入 `CsWin32`（`<CsWin32RunAsBuildTask>true</CsWin32RunAsBuildTask>` + `NativeMethods.json` `"allowMarshaling": false`）+ `SafeHandle` |
 | **测试框架**     | `xunit.v3` + `Microsoft.Testing.Platform`                                            | `tests/Sheath.Tests` 通过 `global.json` 启用 MTP 运行器                                                                                                                                                                                              |
 | **显式禁用依赖** | —                                                                                    | 禁用 `Microsoft.Extensions.Hosting`、`System.ServiceProcess.ServiceController`（会拖入 `EventLog`）、`Spectre.Console.Cli`、`Mono.Posix`（破坏 NativeAOT）                                                                                           |
@@ -17,7 +17,7 @@
 | 里程碑   | 能力触点                                                                  | 实现机制                                                                                      | 边界与说明                                                                                                                                                                                                                                                                                                                                                 |
 |:---------|:--------------------------------------------------------------------------|:----------------------------------------------------------------------------------------------|:-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | **M1-A** | Linux 目录符号链接与 `+x` 权限                                            | **纯 .NET BCL**                                                                               | `Directory.CreateSymbolicLink` + `File.SetUnixFileMode`（`UnixFileMode`）；保留现有纯 BCL 跨平台逻辑，新增目录链接的 Windows 分支暂抛 `PlatformNotSupportedException` 占位                                                                                                                                                                                 |
-| **M1-B** | 原生配置抓取、审计与预检（`profile`）                                     | **纯 .NET BCL**                                                                               | `HttpClient`、`Utf8JsonReader`、`ProcessRunner`，零互操作；原生 JSON/JSONC 配置保持只读零改写                                                                                                                                                                                                                                                              |
+| **M1-B** | 原生配置抓取、存储与预检（`profile`）                                     | **纯 .NET BCL**                                                                               | `HttpClient`、`ProcessRunner`，零互操作；原生 JSON/JSONC 配置保持只读零改写，预检由 `SingBoxConfigChecker` 调内核 `sing-box check` 完成                                                                                                                                                                                                                    |
 | **M2**   | 非服务运行、被动提权与状态监控（`run` / `status` / `stop` / `logs`）      | **纯 .NET BCL**                                                                               | 前台使用 `PosixSignalRegistration.Create`（Windows 预留 `Console.CancelKeyPress`）；后台采用 `setsid` 会话脱离、`/proc/<pid>/stat` 启动时间戳指纹校验、平台无关提权接口（Linux 内部调用 `sudo`）及日志流式读取                                                                                                                                             |
 | **M3**   | Linux 权限与 UID 检测                                                     | **BCL 优先**，按需 `[LibraryImport("libc")]`                                                  | 首选 `Environment.IsPrivilegedProcess`（`geteuid() == 0`）；仅在 `SUDO_UID`/CLI 探测不足时补充手写 `[LibraryImport("libc")]`                                                                                                                                                                                                                               |
 | **M3**   | `systemd` / `sysusers` / Polkit / SELinux / `journalctl`                  | **`ProcessRunner` + BCL 文件 API**                                                            | 调用 `systemctl`、`systemd-sysusers`、`loginctl`、`journalctl`、`getenforce`/`restorecon` 并原子写入 Polkit `.rules`；不直接 P/Invoke `libsystemd.so` / `libselinux.so`                                                                                                                                                                                    |
@@ -48,8 +48,8 @@
 |:-------------------------|:-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|:---------------------------------------------------------------------------------------------------------------------------------------------------------|
 | **`Progress`**           | `core install`、`core upgrade`、`self update`（存在 `Content-Length` 时的下载与解压）                                                                                                    | 降级为纯文本阶段日志行（`Downloading...`、`Verifying SHA-256...`、`Extracting...`）                                                                      |
 | **`Status`**             | `core` API 查询、`profile add/update` 拉取与预检、`run --dry-run`、`start/stop/restart/reload` 就绪等待（非 `--no-wait`）                                                                | 降级为单行静态文本提示（无 ANSI 光标控制序列）                                                                                                           |
-| **`Table`**              | `core list`、`profile list`、`profile update --dry-run` 摘要                                                                                                                             | 使用 `TableBorder.Simple` 或纯文本对齐列（当 `!Capabilities.Ansi` 时不输出颜色转义码）                                                                   |
-| **`Panel` / `Tree`**     | `status`（摘要 `Panel`；`--verbose` 展示核心 -> 渠道 -> 服务锁定 -> 配置的 `Tree`）、`core verify` / 配置审计多条告警汇总 `Panel`                                                        | 降级为缩进式 `key: value` 纯文本行                                                                                                                       |
+| **`Table`**              | `core list`、`profile list`                                                                                                                                                              | 使用 `TableBorder.Simple` 或纯文本对齐列（当 `!Capabilities.Ansi` 时不输出颜色转义码）                                                                   |
+| **`Panel` / `Tree`**     | `status`（摘要 `Panel`；`--verbose` 展示核心 -> 渠道 -> 服务锁定 -> 配置的 `Tree`）、`core verify` / 配置预检输出汇总 `Panel`                                                            | 降级为缩进式 `key: value` 纯文本行                                                                                                                       |
 | **`SelectionPrompt`**    | 缺省参数消歧：`run`（多缓存且无激活配置）、`core use`（未指定版本）、`core upgrade`（立即应用 vs 延迟生效）、`profile use/remove`（未指定名称）、服务操作（同时存在 `system` 与 `user`） | **严禁调用**；`!CanPrompt` 时快速失败返回退出码 `2` 并提示明确 CLI 参数（`core upgrade` 非 TTY 时默认尝试立即应用，文件锁定则自动回退 `PendingVersion`） |
 | **`ConfirmationPrompt`** | 破坏性/状态变更及被动提权操作：`core cleanup`、`profile remove`、`run` 权限不足后询问特权重启、`service remove`、`self uninstall`                                                        | 若指定 `-y/--yes` 则直接执行；否则 `!CanPrompt` 时安全中止（权限不足返回退出码 `4`，其余返回退出码 `2`）                                                 |
 
@@ -66,7 +66,7 @@ Sheath/
 │   ├── NativeMethods.json      # (M5 引入) { "allowMarshaling": false }，兼容 DisableRuntimeMarshalling
 │   ├── Program.cs              # [assembly: DisableRuntimeMarshalling]、System.CommandLine 根命令装配
 │   ├── Cli/                    # 命令定义、全局标志 (-y/--yes)、退出码契约、CliOutput 5 阶段适配
-│   ├── Core/                   # sing-box 双渠道版本库（stable/unstable）、目录链接切换、下载/校验/裁剪/回退、Tags 解析、Utf8JsonReader 审计、原生 profile 缓存与订阅拉取
+│   ├── Core/                   # sing-box 双渠道版本库（stable/unstable）、目录链接切换、下载/校验/裁剪/回退、Tags 解析、SingBoxConfigChecker 预检、原生 profile 缓存与订阅拉取
 │   ├── Orchestration/          # 5 级配置解析、外部预检编排、非服务后台托管状态机、安全重载状态机、异步就绪探针、有界日志环形缓冲
 │   ├── Platform/
 │   │   ├── Linux/              # systemd (system/user) 模板、sysusers.d 检测、Polkit 规则、journalctl 封装、按需 [LibraryImport("libc")]
@@ -128,10 +128,10 @@ Sheath/
 | `sheath core verify [version] [--stable\|--unstable]`                                               |         M1-A          | 校验本地内核文件完整性（SHA-256 与清单一致）、版本号 `>= 1.14` 及编译 `Tags`                                                                                                                                                                                             | `0`, `1`, `2`                     |
 | `sheath core downgrade [--stable\|--unstable]`                                                      |         M1-A          | 回退当前/指定渠道至 `PreviousVersion`（若被锁则写入 `PendingVersion`）                                                                                                                                                                                                   | `0`, `1`, `2`                     |
 | `sheath core cleanup [--stable\|--unstable] [--dry-run]`                                            |         M1-A          | 清理当前/指定渠道除 `Current` 与 `Pending` 外的全部历史版本（含 `Previous`）；需确认或 `-y`                                                                                                                                                                              | `0`, `1`, `2`                     |
-| `sheath profile add <path\|url> [--name <name>]`                                                    |         M1-B          | 支持本地单文件快照复制（标记为 `local`，禁止无 URL 更新）与原生 `sing-box` JSON/JSONC 远程订阅 URL（记录 URL、ETag、更新时间与 `subscription-userinfo` 流量/到期头），暂存预检 + `Utf8JsonReader` 审计通过后扁平写入托管目录                                             | `0`, `1`, `2`, `3`                |
+| `sheath profile add <path\|url> [--name <name>]`                                                    |         M1-B          | 支持本地单文件快照复制与原生 `sing-box` JSON/JSONC 远程订阅 URL（记录 `file_name` 与远端 `url`/`updated_at_utc`），暂存经 `SingBoxConfigChecker` 预检通过后以 `0600` 扁平写入 `0700` 托管目录                                                                            | `0`, `1`, `2`, `3`                |
 | `sheath profile <list\|use\|remove\|show> [name]`                                                   |         M1-B          | 管理本地托管 `profiles/sing-box/` 缓存（`profiles.json` + 扁平 `<name>.json`/`.jsonc`）；`use` 设定当前激活配置；`remove` 需确认或 `-y`                                                                                                                                  | `0`, `1`, `2`                     |
-| `sheath profile update [name] [--dry-run]`                                                          |         M1-B          | 重新拉取已绑定订阅 URL，在暂存副本运行 `sing-box check` 与只读审计（失败返回 `3` 且不覆盖可用配置）；`--dry-run` 展示差异摘要 `Table` 而不落盘                                                                                                                           | `0`, `1`, `2`, `3`                |
-| `sheath run [-c <file>\|-C <dir>] [-D <dir>] [-p <name>] [--dry-run] [-d\|--daemon] [--elevate]`    |          M2           | 启动前消费 `PendingVersion`；按 5 级规则解析配置；`--dry-run` 仅执行 `sing-box check` 与安全审计不启动；被动提权为主（权限不足秒退时 TTY 弹出平台无关 `ConfirmationPrompt` 询问特权重启），`--elevate` 可直接提权；`-d/--daemon` 脱离终端后台长驻并记录 `run-state.json` | 预检 `1..4`；前台透传子进程退出码 |
+| `sheath profile update [name]`                                                                      |         M1-B          | 重新拉取已绑定订阅 URL，在暂存副本运行 `SingBoxConfigChecker` 预检，通过后原子更新（失败返回 `3` 且不覆盖可用配置）                                                                                                                                                      | `0`, `1`, `2`, `3`                |
+| `sheath run [-c <file>\|-C <dir>] [-D <dir>] [-p <name>] [--dry-run] [-d\|--daemon] [--elevate]`    |          M2           | 启动前消费 `PendingVersion`；按 5 级规则解析配置；`--dry-run` 仅执行 `SingBoxConfigChecker` 预检不启动；被动提权为主（权限不足秒退时 TTY 弹出平台无关 `ConfirmationPrompt` 询问特权重启），`--elevate` 可直接提权；`-d/--daemon` 脱离终端后台长驻并记录 `run-state.json` | 预检 `1..4`；前台透传子进程退出码 |
 | `sheath service <install\|remove\|re-pin\|enable\|disable> [--scope system\|user] [-c\|-C\|-p]`     | M3 (Linux) / M5 (Win) | 系统服务生命周期与内核锁定；仅存在单 scope 时自动检测，`install`/`re-pin` 消费用户态 `PendingVersion` 并校验配置与证书路径可读性，由管理员复制锁定内核/宿主；`--scope system` 强制显式提权且包含 `CAP_NET_BIND_SERVICE` 兼顾服务端特权端口                               | `0`, `1`, `2`, `3`, `4`, `5`      |
 | `sheath stop [--scope system\|user] [--no-wait] [--timeout <sec>] [--force]`                        |  M2 (M3/M5 扩展服务)  | M2 校验 `run-state.json` 与 `/proc/<pid>/stat` 启动时间戳防 PID 复用，发 `SIGTERM` 优雅关闭非服务后台实例（`elevated=true` 或权限不足时自动按平台提权发信号），超时升级 `SIGKILL`；M3/M5 扩展系统服务停止                                                                | `0`, `1`, `2`, `4`, `5`, `6`      |
 | `sheath <start\|restart\|reload> [--scope system\|user] [-c\|-C\|-p] [--no-wait] [--timeout <sec>]` | M3 (Linux) / M5 (Win) | 服务启动、重启与重载（单 scope 自动检测）；预检先行（失败返回 `3` 且保持运行中进程零断流），随后异步就绪/停止探针                                                                                                                                                        | `0`, `1`, `2`, `3`, `4`, `5`, `6` |
@@ -157,13 +157,13 @@ Sheath/
    ```text
    sheath core install [--mirror https://mirror.example/]   # 默认拉取最新 stable (>= 1.14)，校验 SHA-256 并激活
    sheath profile add ./config.json                         # 本地导入（或传入原生 JSON 订阅 URL）；自动预检并设为激活配置
-   sheath run --dry-run                                     # 仅执行预检与安全审计不启动（适合服务端或手写 -c/-C 检查）
+   sheath run --dry-run                                     # 仅执行内核预检不启动（适合服务端或手写 -c/-C 检查）
    sheath run -d && sheath status && sheath stop            # 后台长驻（权限不足时交互确认特权重启，或直接传 --elevate）、监控与优雅关闭
    ```
 2. **日常内核升级与配置切换（Daily Switch & Upgrade）**
    ```text
    sheath core upgrade                 # 校验下载；TTY 选择立即替换或写入 PendingVersion；若服务漂移则提示 re-pin
-   sheath profile update --dry-run     # 预览远程订阅差异；正式 update 时先跑暂存 sing-box check，失败返回 3 不破坏现有配置
+   sheath profile update               # 拉取订阅并先跑暂存 sing-box check，失败返回 3 不破坏现有配置
    sheath reload                       # M3 服务化后预检零断流重载（若已升级内核且需服务生效，先执行 sudo sheath service re-pin）
    ```
 3. **安全服务部署与零断流重载（客户端与服务端适用）**
@@ -213,15 +213,13 @@ Sheath/
 
 - **交付范围**：
     1. 实现 `sheath profile <add|list|use|remove|show|update>` 与 `profiles/sing-box/` 扁平隔离存储（`profiles.json` 含
-       `schema_version = 1` + 扁平配置文件 `<name>.json`/`.jsonc`，默认文件权限）：
-         - **本地文件导入**：复制单文件快照至托管目录并标记为 `local`（与源文件解耦，禁止无绑定 URL 直接 `update`
+       `schema_version = 1` + 扁平配置文件 `<name>.json`/`.jsonc`，目录 `0700`、文件 `0600`）：
+         - **本地文件导入**：复制单文件快照至托管目录（`remote = null`，禁止无绑定 URL 直接 `update`
            ；多文件目录配置通过零侵入 `-C <dir>` 直接运行，服务端外部证书使用绝对路径）。
          - **原生远程订阅**：仅接收 `sing-box` 原生 JSON/JSONC URL（不支持 Base64/URI 转换或模板覆写合并；非 JSON
-           直接报错说明），记录订阅 URL、ETag、更新时间并解析 `subscription-userinfo` 响应头（流量/到期信息）。
-         - **暂存预检、安全审计与更新预览**：导入与 `update` 均在暂存文件通过 `sing-box check` 与 `Utf8JsonReader`
-           轻量安全审计后才原子落盘（失败返回 `3` 且绝不覆盖可用配置）；审计仅聚焦 `sing-box check` 无法覆盖的宿主风险（警告
-           `experimental.clash_api.external_controller` 暴露 `0.0.0.0/::`、外部证书路径缺失提醒等，绝不对服务端 `inbounds`
-           监听 `0.0.0.0` 误报，也不重复实现内核自带的废弃字段校验）；支持 `update --dry-run` 变更摘要预览。
+           直接报错说明），记录订阅 URL 与更新时间（`remote: { url, updated_at_utc }`）。
+         - **暂存预检**：通过轻量 `SingBoxConfigChecker` 调用内核 `sing-box check` 并收集输出（支持 `-c`/`-C` 与可选 `-D`
+           ），导入与 `update` 均在暂存文件通过预检后才原子落盘（失败返回 `3` 且绝不覆盖可用配置）。
     2. 实现统一 5 级配置解析引擎（服务于后续 `run`、`start`、`restart`、`reload`、`service install`）。
 - **M1 验收门禁（DoD）**：
     - `dotnet test`（`xunit.v3`）全部通过。
@@ -234,7 +232,7 @@ Sheath/
 - **交付范围**：
     1. 实现 `sheath run [-c|-C] [-D] [-p|--profile] [--dry-run] [-d|--daemon] [--elevate]`：
          - 启动前消费 `PendingVersion`，按 5 级配置解析规则解析配置（工作目录 `-D` 默认指向 `state/sing-box/`）；`--dry-run`
-           仅执行 `sing-box check` 与安全审计后退出（适合服务端或手写 `-c/-C` 只检不启）。
+           仅执行 `SingBoxConfigChecker` 预检后退出（适合服务端或手写 `-c/-C` 只检不启）。
          - **平台无关的被动提权为主 + `--elevate` 为辅**：默认直接以当前权限尝试启动；若内核启动秒退且输出匹配权限不足特征（覆盖客户端
            TUN、服务端 `< 1024` 特权端口等所有越权场景），交互终端下通过 `ConfirmationPrompt` 以平台无关文案询问是否以特权模式重启（
            `-y` 自动确认，`!CanPrompt` 返回退出码 `4`）；传入 `--elevate` 时直接以平台提权机制启动（Linux 内部调用 `sudo`

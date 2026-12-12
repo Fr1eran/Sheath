@@ -90,15 +90,12 @@ internal sealed class ProfileStore(SheathPaths paths, string coreId = SheathPath
     public async Task<IReadOnlyList<ProfileStatusRecord>> ListAsync(CancellationToken ct = default)
     {
         var manifest = await LoadManifestAsync(ct);
-        string? effectiveActive = TryFindEntry(manifest, manifest.ActiveProfile, out string? activeName, out _)
-            ? activeName
-            : null;
 
         return
         [
             .. manifest
                 .Profiles.OrderBy(static kv => kv.Key, StringComparer.OrdinalIgnoreCase)
-                .Select(kv => BuildStatusRecord(kv.Key, kv.Value, effectiveActive))
+                .Select(kv => BuildStatusRecord(kv.Key, kv.Value, manifest.ActiveProfile))
         ];
     }
 
@@ -111,11 +108,7 @@ internal sealed class ProfileStore(SheathPaths paths, string coreId = SheathPath
             throw new KeyNotFoundException($"Profile '{validatedName}' does not exist.");
         }
 
-        string? effectiveActive = TryFindEntry(manifest, manifest.ActiveProfile, out string? activeName, out _)
-            ? activeName
-            : null;
-
-        ProfileStatusRecord record = BuildStatusRecord(canonicalName, entry, effectiveActive);
+        ProfileStatusRecord record = BuildStatusRecord(canonicalName, entry, manifest.ActiveProfile);
         if (!record.Exists)
         {
             throw new FileNotFoundException(
@@ -229,27 +222,15 @@ internal sealed class ProfileStore(SheathPaths paths, string coreId = SheathPath
             StringComparison.OrdinalIgnoreCase
         );
 
-        ProfileEntryDto? existing = null;
-        if (TryFindEntry(manifest, validatedName, out string? existingKey, out ProfileEntryDto? found))
-        {
-            if (!overwrite)
-            {
-                throw new InvalidOperationException(
-                    $"Profile '{existingKey}' already exists. Pass overwrite to replace it."
-                );
-            }
-
-            existing = found;
-        }
+        ProfileEntryDto? existing = EnsureWritableTarget(
+            manifest,
+            validatedName,
+            extension,
+            overwrite
+        );
 
         string fileName = $"{validatedName}{extension}";
         string destinationPath = paths.GetProfileFilePath(fileName, coreId);
-        if (existing is null && !overwrite && File.Exists(destinationPath))
-        {
-            throw new InvalidOperationException(
-                $"An unmanaged file '{fileName}' already exists on disk. Pass overwrite to replace it."
-            );
-        }
 
         StoreHelper.CopyReplace(
             sourceFilePath,
@@ -307,7 +288,44 @@ internal sealed class ProfileStore(SheathPaths paths, string coreId = SheathPath
         return new ProfileStatusRecord(name, entry, isActive, exists, filePath);
     }
 
-    private static bool TryFindEntry(
+    internal ProfileEntryDto? EnsureWritableTarget(
+        ProfilesManifestDto manifest,
+        string validatedName,
+        string extension,
+        bool overwrite
+    )
+    {
+        ProfileEntryDto? existing = TryFindEntry(
+            manifest,
+            validatedName,
+            out string? existingKey,
+            out ProfileEntryDto? found
+        )
+            ? found
+            : null;
+
+        if (!overwrite)
+        {
+            if (existing is not null)
+            {
+                throw new InvalidOperationException(
+                    $"Profile '{existingKey}' already exists. Pass overwrite to replace it."
+                );
+            }
+
+            string fileName = $"{validatedName}{extension}";
+            if (File.Exists(paths.GetProfileFilePath(fileName, coreId)))
+            {
+                throw new InvalidOperationException(
+                    $"An unmanaged file '{fileName}' already exists on disk. Pass overwrite to replace it."
+                );
+            }
+        }
+
+        return existing;
+    }
+
+    internal static bool TryFindEntry(
         ProfilesManifestDto manifest,
         string? targetName,
         [NotNullWhen(true)] out string? canonicalName,
