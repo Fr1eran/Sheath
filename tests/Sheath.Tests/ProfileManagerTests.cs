@@ -1,5 +1,4 @@
 using System.Net;
-using System.Security.Cryptography;
 using System.Text;
 using Sheath.Core;
 using Sheath.Orchestration;
@@ -35,7 +34,7 @@ public sealed class ProfileManagerTests : IDisposable
     public async Task AddLocalAsync_ValidConfigChecksAndImportsWithOptionalStateDir()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        await SetupManagedCoreAsync("1.14.9", ct);
+        await TestCoreHelpers.SetupManagedCoreAsync(_paths, "1.14.9", ct);
         string sourceFile = await WriteLocalSourceAsync("home.json", "{\"log\":{}}", ct);
 
         var runner = new RecordingProcessRunner((_, _, _) =>
@@ -70,7 +69,7 @@ public sealed class ProfileManagerTests : IDisposable
     public async Task AddLocalAsync_CheckFailureDoesNotPersistAndFailsFastOnDuplicate()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        await SetupManagedCoreAsync("1.14.9", ct);
+        await TestCoreHelpers.SetupManagedCoreAsync(_paths, "1.14.9", ct);
         string badFile = await WriteLocalSourceAsync("bad.json", "{invalid", ct);
 
         var runner = new RecordingProcessRunner((_, _, _) =>
@@ -103,7 +102,7 @@ public sealed class ProfileManagerTests : IDisposable
     public async Task AddRemoteAsync_FetchesWithCoreVersionUserAgentChecksAndPersists()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        await SetupManagedCoreAsync("1.14.9", ct);
+        await TestCoreHelpers.SetupManagedCoreAsync(_paths, "1.14.9", ct);
         string? capturedUserAgent = null;
         string? checkedContent = null;
 
@@ -148,7 +147,7 @@ public sealed class ProfileManagerTests : IDisposable
     public async Task AddRemoteAsync_CheckFailureDoesNotPersistOrLeaveStagingBehind()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        await SetupManagedCoreAsync("1.14.9", ct);
+        await TestCoreHelpers.SetupManagedCoreAsync(_paths, "1.14.9", ct);
 
         var runner = new RecordingProcessRunner((_, _, _) =>
             Task.FromResult(new ProcessResult(1, string.Empty, "FATAL[0000] bad remote json"))
@@ -175,10 +174,10 @@ public sealed class ProfileManagerTests : IDisposable
     }
 
     [Fact]
-    public async Task UpdateAsync_HandlesSuccessFailureDryRunLocalRejectionAndMissingCacheHealing()
+    public async Task UpdateAsync_HandlesSuccessFailureLocalRejectionAndMissingCacheHealing()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        await SetupManagedCoreAsync("1.14.9", ct);
+        await TestCoreHelpers.SetupManagedCoreAsync(_paths, "1.14.9", ct);
 
         string localFile = await WriteLocalSourceAsync("local.json", "{\"local\":true}", ct);
         string remotePayload = "{\"v\":1}";
@@ -268,7 +267,7 @@ public sealed class ProfileManagerTests : IDisposable
             return;
         }
 
-        await SetupManagedCoreAsync("1.14.9", ct);
+        await TestCoreHelpers.SetupManagedCoreAsync(_paths, "1.14.9", ct);
         string binaryPath = _paths.GetChannelVersionBinaryPath(CoreChannel.Stable, "1.14.9");
         await File.WriteAllBytesAsync(binaryPath, "tampered-bytes"u8.ToArray(), ct);
 
@@ -303,30 +302,6 @@ public sealed class ProfileManagerTests : IDisposable
         return new ProfileManager(_paths, _profileStore, fetcher, checker, coreResolver);
     }
 
-    private async Task SetupManagedCoreAsync(string version, CancellationToken ct)
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        string versionDir = _paths.GetChannelVersionDir(CoreChannel.Stable, version);
-        Directory.CreateDirectory(versionDir);
-
-        string binaryPath = _paths.GetChannelVersionBinaryPath(CoreChannel.Stable, version);
-        byte[] dummyBytes = Encoding.UTF8.GetBytes($"dummy-{version}");
-        await File.WriteAllBytesAsync(binaryPath, dummyBytes, ct);
-        File.SetUnixFileMode(
-            binaryPath,
-            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
-        );
-
-        string sha256 = Convert.ToHexStringLower(SHA256.HashData(dummyBytes));
-        var coreStore = new CoreStore(_paths);
-        await coreStore.RegisterInstalledAsync(CoreChannel.Stable, version, sha256, ct: ct);
-        await coreStore.ActivateAsync(CoreChannel.Stable, version, switchActiveChannel: true, ct: ct);
-    }
-
     private async Task<string> WriteLocalSourceAsync(
         string fileName,
         string content,
@@ -337,40 +312,5 @@ public sealed class ProfileManagerTests : IDisposable
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         await File.WriteAllTextAsync(path, content, ct);
         return path;
-    }
-
-    private sealed class RecordingProcessRunner(
-        Func<string, IReadOnlyList<string>, CancellationToken, Task<ProcessResult>> callback
-    ) : IProcessRunner
-    {
-        private ProcessResult? _overrideResult;
-        public int CallCount { get; private set; }
-        public IReadOnlyList<string>? LastArguments { get; private set; }
-
-        public Task<ProcessResult> RunAsync(
-            string programName,
-            IReadOnlyList<string> arguments,
-            string? workingDirectory = null,
-            CancellationToken ct = default
-        )
-        {
-            CallCount++;
-            LastArguments = arguments;
-            return _overrideResult is { } overridden
-                ? Task.FromResult(overridden)
-                : callback(programName, arguments, ct);
-        }
-
-        public void SetResult(ProcessResult result) => _overrideResult = result;
-    }
-
-    private sealed class StubHttpMessageHandler(
-        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler
-    ) : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(
-            HttpRequestMessage request,
-            CancellationToken cancellationToken
-        ) => handler(request, cancellationToken);
     }
 }

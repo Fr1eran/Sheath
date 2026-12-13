@@ -39,8 +39,10 @@
    - 终端渲染：仅使用 `Spectre.Console` 核心渲染库；在非 TTY 重定向场景下自动旁路富文本渲染。
    - **严格禁用**：`Spectre.Console.Cli`、`Microsoft.Extensions.Hosting`、`System.ServiceProcess.ServiceController`（会引入反射、体积膨胀或 `EventLog` 依赖）。
 3. **配置边界（手写零侵入 + 托管受控隔离）**：
-   - **用户手写配置（`-c / -C`）**：绝不生成、改写、合并或格式化用户的 `sing-box` JSON/JSONC 文件；旁路审计仅允许使用 `Utf8JsonReader`（只读、零分配），作为外部 `sing-box check` 的补充检查。
-   - **托管配置（`sheath profile`）**：配置缓存、订阅导入与模板覆写合并产物一律写入 `sheath` 专属托管目录，使用 `JsonNode` + `Utf8JsonWriter`（零反射 AOT 安全路径）生成，并做安全清洗（如禁默认 `0.0.0.0` `external_controller` 与路径逃逸拦截）；配置合法性最终裁决权完全交由外部 `sing-box check`。
+    - **用户手写配置（`-c / -C`）**：绝不生成、改写、合并或格式化用户的 `sing-box` JSON/JSONC 文件；配置校验完全委托外部
+      `sing-box check`。
+    - **托管配置（`sheath profile`）**：本地快照与远端原生 `sing-box` JSON/JSONC 订阅一律只读暂存，经 `sing-box check`
+      预检通过后以最小权限写入 `sheath` 专属托管目录，绝不改写或合并配置内容。
 4. **序列化与原生互操作**：
    - 内部清单与状态报文一律使用 `System.Text.Json` 源生成器（`[JsonSerializable]`），并启用 `.NET 10` `AllowDuplicateProperties = false`（或 `JsonSerializerOptions.Strict`）。
    - 原生互操作优先使用 .NET 10 BCL（如 `ProcessStartInfo.CreateNewProcessGroup`、`Process.SafeHandle`、

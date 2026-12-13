@@ -130,37 +130,4 @@ public sealed class SingBoxConfigCheckerTests
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => checkTask);
     }
-
-    private sealed class RecordingProcessRunner(ProcessResult result) : IProcessRunner
-    {
-        public string? LastProgramName { get; private set; }
-        public IReadOnlyList<string>? LastArguments { get; private set; }
-
-        public Task<ProcessResult> RunAsync(
-            string programName,
-            IReadOnlyList<string> arguments,
-            string? workingDirectory = null,
-            CancellationToken ct = default
-        )
-        {
-            LastProgramName = programName;
-            LastArguments = arguments;
-            return Task.FromResult(result);
-        }
-    }
-
-    private sealed class DelayedProcessRunner(TaskCompletionSource? started = null) : IProcessRunner
-    {
-        public async Task<ProcessResult> RunAsync(
-            string programName,
-            IReadOnlyList<string> arguments,
-            string? workingDirectory = null,
-            CancellationToken ct = default
-        )
-        {
-            started?.TrySetResult();
-            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
-            return new ProcessResult(0, string.Empty, string.Empty);
-        }
-    }
 }

@@ -1,5 +1,4 @@
 using Spectre.Console;
-using Spectre.Console.Rendering;
 
 namespace Sheath.Cli;
 
@@ -11,6 +10,8 @@ internal sealed class CliOutput(
     private readonly IAnsiConsole _errConsole = CreateConsole(stderr ?? Console.Error);
     private readonly bool _isInputRedirected = isInputRedirected ?? Console.IsInputRedirected;
     private readonly IAnsiConsole _outConsole = CreateConsole(stdout ?? Console.Out);
+    private readonly TextWriter _stderr = stderr ?? Console.Error;
+    private readonly TextWriter _stdout = stdout ?? Console.Out;
 
     public bool IsInteractive => _outConsole.Profile.Capabilities.Interactive;
 
@@ -43,7 +44,33 @@ internal sealed class CliOutput(
         _outConsole.Write(table);
     }
 
-    public void WriteRenderable(IRenderable renderable) => _outConsole.Write(renderable);
+    public void WriteRawLine(string line) => _stdout.WriteLine(line);
+
+    public void WriteErrorRawLine(string line) => _stderr.WriteLine(line);
+
+    public void WriteKeyValuePanel(string title, IReadOnlyList<(string Key, string Value)> rows)
+    {
+        if (rows.Count == 0)
+        {
+            return;
+        }
+
+        int keyWidth = rows.Max(static r => r.Key.Length);
+        if (IsInteractive)
+        {
+            string body = string.Join(
+                Environment.NewLine,
+                rows.Select(r => $"{Markup.Escape(r.Key.PadRight(keyWidth))}: {Markup.Escape(r.Value)}"));
+            var panel = new Panel(new Markup(body)).Header(Markup.Escape(title));
+            _outConsole.Write(panel);
+            return;
+        }
+
+        foreach ((string key, string value) in rows)
+        {
+            WriteInfo($"{key.PadRight(keyWidth)}: {value}");
+        }
+    }
 
     public async Task<T> RunStatusAsync<T>(
         string statusMessage,

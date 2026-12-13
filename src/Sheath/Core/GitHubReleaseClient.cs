@@ -99,23 +99,36 @@ internal sealed class GitHubReleaseClient(HttpClient httpClient, string? githubT
             }
             case CoreChannel.Unstable:
             {
-                string url = $"{SingBoxReleaseApiBase}?per_page=20";
-                using var request = CreateApiGetRequest(url);
-                using var response = await SendAsync(
-                    request,
-                    HttpCompletionOption.ResponseContentRead,
-                    "GitHub releases list",
-                    ct);
+                const int perPage = 10;
+                const int maxPages = 5;
+                string? nextUrl = $"{SingBoxReleaseApiBase}?per_page={perPage}";
 
-                var releases = await response.Content.ReadFromJsonAsync(
-                                   SheathJsonContext.Default.GitHubReleaseDtoArray,
-                                   ct)
-                               ?? throw new InvalidDataException(
-                                   "The GitHub Releases API returned an empty JSON payload.");
+                for (int page = 1; page <= maxPages && nextUrl is not null; page++)
+                {
+                    using var request = CreateApiGetRequest(nextUrl);
+                    using var response = await SendAsync(
+                        request,
+                        HttpCompletionOption.ResponseContentRead,
+                        "GitHub releases list",
+                        ct);
 
-                return releases.FirstOrDefault(static r => !r.Draft && r.Prerelease)
-                       ?? throw new InvalidOperationException(
-                           "No non-draft prerelease was found in the latest 20 GitHub releases for the unstable channel.");
+                    var releases = await response.Content.ReadFromJsonAsync(
+                                       SheathJsonContext.Default.GitHubReleaseDtoArray,
+                                       ct)
+                                   ?? throw new InvalidDataException(
+                                       "The GitHub Releases API returned an empty JSON payload.");
+
+                    GitHubReleaseDto? found = releases.FirstOrDefault(static r => !r.Draft && r.Prerelease);
+                    if (found is not null)
+                    {
+                        return found;
+                    }
+
+                    nextUrl = TryGetNextPageUrl(response.Headers);
+                }
+
+                throw new InvalidOperationException(
+                    $"No non-draft prerelease was found within {maxPages} pages of GitHub releases for the unstable channel.");
             }
             default:
                 throw new ArgumentOutOfRangeException(nameof(channel), channel, null);
@@ -371,6 +384,35 @@ internal sealed class GitHubReleaseClient(HttpClient httpClient, string? githubT
         }
 
         return true;
+    }
+
+    private static string? TryGetNextPageUrl(HttpResponseHeaders headers)
+    {
+        if (!headers.TryGetValues("Link", out IEnumerable<string>? values))
+        {
+            return null;
+        }
+
+        foreach (string headerValue in values)
+        {
+            foreach (string part in headerValue.Split(','))
+            {
+                if (!part.Contains("rel=\"next\"", StringComparison.OrdinalIgnoreCase)
+                    && !part.Contains("rel='next'", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                int start = part.IndexOf('<');
+                int end = part.IndexOf('>', start + 1);
+                if (start >= 0 && end > start + 1)
+                {
+                    return part[(start + 1)..end].Trim();
+                }
+            }
+        }
+
+        return null;
     }
 
     private static (string Os, string Ext) GetPlatformPackageSpec()

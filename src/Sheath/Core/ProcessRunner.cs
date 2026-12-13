@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 
 namespace Sheath.Core;
@@ -54,10 +55,19 @@ internal sealed class ProcessRunner : IProcessRunner
                 {
                     process.Kill(true);
                 }
-                catch (InvalidOperationException)
+                catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
                 {
-                    // Process has terminated before Kill method be called
+                    // Process has terminated or cannot be killed
                 }
+            }
+
+            try
+            {
+                await Task.WhenAll(stdoutTask, stderrTask);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException)
+            {
+                // Drain output tasks to avoid unobserved exceptions on cancellation
             }
 
             throw;

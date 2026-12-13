@@ -4,7 +4,9 @@ namespace Sheath.Orchestration;
 
 internal sealed record ProfileOperationResult(
     ConfigCheckResult CheckResult,
-    ProfileEntryDto? Entry
+    ProfileEntryDto? Entry,
+    bool IsActive = false,
+    bool AutoActivated = false
 )
 {
     public bool IsSuccess => CheckResult.IsValid;
@@ -53,13 +55,13 @@ internal sealed class ProfileManager(
             return new ProfileOperationResult(checkResult, Entry: null);
         }
 
-        ProfileEntryDto entry = await profileStore.ImportLocalAsync(
+        (ProfileEntryDto entry, bool isActive, bool autoActivated) = await profileStore.ImportLocalWithStatusAsync(
             validatedName,
             sourceFilePath,
             overwrite,
             ct
         );
-        return new ProfileOperationResult(checkResult, entry);
+        return new ProfileOperationResult(checkResult, entry, isActive, autoActivated);
     }
 
     public async Task<ProfileOperationResult> AddRemoteAsync(
@@ -150,7 +152,7 @@ internal sealed class ProfileManager(
                 return new ProfileOperationResult(checkResult, Entry: null);
             }
 
-            ProfileEntryDto entry = await profileStore.SaveRemoteAsync(
+            (ProfileEntryDto entry, bool isActive, bool autoActivated) = await profileStore.SaveRemoteWithStatusAsync(
                 validatedName,
                 stagingPath,
                 sourceUri.AbsoluteUri,
@@ -158,11 +160,11 @@ internal sealed class ProfileManager(
                 overwrite,
                 ct
             );
-            return new ProfileOperationResult(checkResult, entry);
+            return new ProfileOperationResult(checkResult, entry, isActive, autoActivated);
         }
         finally
         {
-            TryDeleteDirectory(stagingDir);
+            StoreHelper.TryDeleteDirectory(stagingDir);
         }
     }
 
@@ -176,15 +178,4 @@ internal sealed class ProfileManager(
         sourceUri.AbsolutePath.EndsWith(ProfileName.JsoncExtension, StringComparison.OrdinalIgnoreCase)
             ? ProfileName.JsoncExtension
             : ProfileName.DefaultExtension;
-
-    private static void TryDeleteDirectory(string path)
-    {
-        try
-        {
-            Directory.Delete(path, recursive: true);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-        }
-    }
 }

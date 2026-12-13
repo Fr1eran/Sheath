@@ -36,7 +36,8 @@ public sealed class CoreCommandTests : IDisposable
         new[] { "core", "use", "1.14.0", "--stable" },
         new[] { "core", "use", "--stable", "--unstable" },
         new[] { "core", "use", "--previous", "--system" },
-        new[] { "core", "use" },
+        new[] { "core", "install", "--mirror", "" },
+        new[] { "core", "upgrade", "--mirror", "   " },
         new[] { "core", "verify", "--stable", "--unstable" },
         new[] { "core", "downgrade", "--stable", "--unstable" },
         new[] { "core", "cleanup", "--stable", "--unstable" },
@@ -58,6 +59,22 @@ public sealed class CoreCommandTests : IDisposable
 
         Assert.Equal(ExitCodes.InvalidArguments, result.ExitCode);
         Assert.Contains("ERROR:", result.Stderr, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CoreUse_WithoutTargetInNonInteractiveMode_Returns1WhenEmptyAnd2WhenPopulated()
+    {
+        CommandResult emptyResult = await InvokeAsync(["core", "use"]);
+        Assert.Equal(ExitCodes.GeneralError, emptyResult.ExitCode);
+        Assert.Contains("No managed sing-box versions are installed", emptyResult.Stderr, StringComparison.Ordinal);
+
+        var store = new CoreStore(_paths);
+        await SeedInstalledVersionAsync(store, CoreChannel.Stable, "1.14.0", "bin",
+            TestContext.Current.CancellationToken);
+
+        CommandResult populatedResult = await InvokeAsync(["core", "use"]);
+        Assert.Equal(ExitCodes.InvalidArguments, populatedResult.ExitCode);
+        Assert.Contains("ERROR:", populatedResult.Stderr, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -277,153 +294,6 @@ public sealed class CoreCommandTests : IDisposable
     }
 
     [Fact]
-    public async Task Install_CustomMaxKeepVersions_PrunesToConfiguredLimit()
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        Directory.CreateDirectory(_paths.ConfigRoot);
-        await File.WriteAllTextAsync(
-            _paths.SettingsFilePath,
-            """
-            {
-              "schema_version": 1,
-              "cores": {
-                "sing-box": { "max_keep_versions": 2 }
-              }
-            }
-            """,
-            ct);
-
-        var store = new CoreStore(_paths);
-        for (int i = 0; i < 4; i++)
-        {
-            await SeedInstalledVersionAsync(store, CoreChannel.Stable, $"1.14.{i}", $"old-{i}", ct);
-            await Task.Delay(5, ct);
-        }
-
-        await store.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
-
-        byte[] binaryBytes = "sing-box-1.14.9-binary"u8.ToArray();
-        (string assetName, byte[] archiveBytes, string archiveSha) =
-            await CreatePlatformArchiveAsync("1.14.9", binaryBytes, ct);
-        string downloadUrl = $"https://github.com/SagerNet/sing-box/releases/download/v1.14.9/{assetName}";
-
-        var handler = new FakeHttpMessageHandler(req =>
-        {
-            string url = req.RequestUri!.ToString();
-            if (url == "https://api.github.com/repos/SagerNet/sing-box/releases/latest")
-            {
-                return JsonResponse(CreateReleaseJson("v1.14.9", prerelease: false, assetName, downloadUrl, archiveSha,
-                    archiveBytes.Length));
-            }
-
-            if (url == downloadUrl)
-            {
-                return BinaryResponse(archiveBytes);
-            }
-
-            return new HttpResponseMessage(HttpStatusCode.NotFound);
-        });
-
-        var runner = new FakeProcessRunner((_, _) => new ProcessResult(
-            0,
-            "sing-box version 1.14.9\nTags: with_gvisor\n",
-            string.Empty));
-
-        CommandResult result = await InvokeAsync(
-            ["core", "install"],
-            () => new HttpClient(handler, disposeHandler: false),
-            runner);
-
-        Assert.Equal(ExitCodes.Success, result.ExitCode);
-        CoreManifestDto manifest = await store.LoadManifestAsync(ct);
-        Assert.Equal("1.14.9", manifest.Stable.CurrentVersion);
-        Assert.Equal("1.14.0", manifest.Stable.PreviousVersion);
-        Assert.Equal(2, manifest.Stable.Versions.Count);
-        Assert.True(manifest.Stable.Versions.ContainsKey("1.14.9"));
-        Assert.True(manifest.Stable.Versions.ContainsKey("1.14.0"));
-    }
-
-    [Fact]
-    public async Task Upgrade_ZeroMaxKeepVersions_PreservesOnlyCurrentPreviousAndPending()
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        Directory.CreateDirectory(_paths.ConfigRoot);
-        await File.WriteAllTextAsync(
-            _paths.SettingsFilePath,
-            """
-            {
-              "schema_version": 1,
-              "cores": {
-                "sing-box": { "max_keep_versions": 0 }
-              }
-            }
-            """,
-            ct);
-
-        var store = new CoreStore(_paths);
-        await SeedInstalledVersionAsync(store, CoreChannel.Stable, "1.14.0", "v0", ct);
-        await SeedInstalledVersionAsync(store, CoreChannel.Stable, "1.14.1", "v1", ct);
-        await SeedInstalledVersionAsync(store, CoreChannel.Stable, "1.14.2", "v2", ct);
-        await SeedInstalledVersionAsync(store, CoreChannel.Stable, "1.14.3", "v3", ct);
-        await store.ActivateAsync(CoreChannel.Stable, "1.14.2", ct: ct);
-        await store.StagePendingAsync(CoreChannel.Stable, "1.14.3", ct);
-
-        byte[] v4Bytes = "sing-box-1.14.4"u8.ToArray();
-        (string v4Asset, byte[] v4Archive, string v4Sha) =
-            await CreatePlatformArchiveAsync("1.14.4", v4Bytes, ct);
-        string v4Url = $"https://github.com/SagerNet/sing-box/releases/download/v1.14.4/{v4Asset}";
-
-        var handler = new FakeHttpMessageHandler(req =>
-        {
-            string url = req.RequestUri!.ToString();
-            if (url == "https://api.github.com/repos/SagerNet/sing-box/releases/latest")
-            {
-                return JsonResponse(CreateReleaseJson("v1.14.4", prerelease: false, v4Asset, v4Url, v4Sha,
-                    v4Archive.Length));
-            }
-
-            if (url == v4Url)
-            {
-                return BinaryResponse(v4Archive);
-            }
-
-            return new HttpResponseMessage(HttpStatusCode.NotFound);
-        });
-
-        var runner = new FakeProcessRunner((_, _) => new ProcessResult(
-            0,
-            "sing-box version 1.14.4\nTags: with_gvisor\n",
-            string.Empty));
-
-        CommandResult result = await InvokeAsync(
-            ["core", "upgrade", "--apply"],
-            () => new HttpClient(handler, disposeHandler: false),
-            runner);
-
-        Assert.Equal(ExitCodes.Success, result.ExitCode);
-        CoreManifestDto manifest = await store.LoadManifestAsync(ct);
-        Assert.Equal("1.14.4", manifest.Stable.CurrentVersion);
-        Assert.Equal("1.14.2", manifest.Stable.PreviousVersion);
-        Assert.Equal("1.14.3", manifest.Stable.PendingVersion);
-        Assert.Equal(3, manifest.Stable.Versions.Count);
-        Assert.True(manifest.Stable.Versions.ContainsKey("1.14.4"));
-        Assert.True(manifest.Stable.Versions.ContainsKey("1.14.2"));
-        Assert.True(manifest.Stable.Versions.ContainsKey("1.14.3"));
-        Assert.False(manifest.Stable.Versions.ContainsKey("1.14.0"));
-        Assert.False(manifest.Stable.Versions.ContainsKey("1.14.1"));
-    }
-
-    [Fact]
     public async Task InstallAndUpgrade_NegativeMaxKeepVersions_ReturnsExitCode1()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -484,7 +354,7 @@ public sealed class CoreCommandTests : IDisposable
         var handler = new FakeHttpMessageHandler(req =>
         {
             string url = req.RequestUri!.ToString();
-            if (url == "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=20")
+            if (url == "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=10")
             {
                 return JsonResponse(
                     $"[{CreateReleaseJson("v1.15.0-rc.1", prerelease: true, unstableAsset, unstableUrl, unstableSha, unstableArchive.Length)}]");
@@ -529,6 +399,8 @@ public sealed class CoreCommandTests : IDisposable
             () => new HttpClient(handler, disposeHandler: false),
             runner);
         Assert.Equal(ExitCodes.Success, second.ExitCode);
+        Assert.Contains("Installed sing-box 1.14.1 in channel 'stable'", second.Stdout, StringComparison.Ordinal);
+        Assert.Contains("sheath core use --stable", second.Stdout, StringComparison.Ordinal);
 
         CoreManifestDto manifest = await store.LoadManifestAsync(ct);
         Assert.Equal(CoreChannel.Unstable, manifest.ActiveChannel);
@@ -998,15 +870,12 @@ public sealed class CoreCommandTests : IDisposable
             tokenResolver: () => null,
             processRunner: processRunner));
 
-        ParseResult parseResult = root.Parse(args);
-        int exitCode = await parseResult.InvokeAsync(
+        int exitCode = await Program.InvokeAsync(
+            root,
+            args,
+            output,
             new InvocationConfiguration { Output = stdout, Error = stderr },
             TestContext.Current.CancellationToken);
-
-        if (parseResult.Errors.Count > 0)
-        {
-            exitCode = ExitCodes.InvalidArguments;
-        }
 
         return new CommandResult(exitCode, stdout.ToString(), stderr.ToString());
     }
@@ -1145,24 +1014,4 @@ public sealed class CoreCommandTests : IDisposable
         };
 
     private sealed record CommandResult(int ExitCode, string Stdout, string Stderr);
-
-    private sealed class FakeHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
-        : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(
-            HttpRequestMessage request,
-            CancellationToken cancellationToken) =>
-            Task.FromResult(responder(request));
-    }
-
-    private sealed class FakeProcessRunner(Func<string, IReadOnlyList<string>, ProcessResult> handler)
-        : IProcessRunner
-    {
-        public Task<ProcessResult> RunAsync(
-            string programName,
-            IReadOnlyList<string> arguments,
-            string? workingDirectory = null,
-            CancellationToken ct = default) =>
-            Task.FromResult(handler(programName, arguments));
-    }
 }

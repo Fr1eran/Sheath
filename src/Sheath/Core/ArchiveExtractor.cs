@@ -162,12 +162,9 @@ internal static class ArchiveExtractor
             Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
 
             await using var outStream = File.Create(targetPath);
-            await using (outStream)
+            if (entry.DataStream is not null)
             {
-                if (entry.DataStream is not null)
-                {
-                    await entry.DataStream.CopyToAsync(outStream, ct);
-                }
+                await entry.DataStream.CopyToAsync(outStream, ct);
             }
 
             extractedSegmentLists.Add(segments);

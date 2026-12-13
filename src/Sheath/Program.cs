@@ -1,8 +1,8 @@
 using System.CommandLine;
 using System.Runtime.CompilerServices;
-using System.Text.Json;
 using Sheath.Cli;
 using Sheath.Core;
+using Sheath.Orchestration;
 
 [assembly: DisableRuntimeMarshalling]
 
@@ -23,6 +23,16 @@ internal static class Program
         var resolvedOutput = output ?? new CliOutput();
         var resolvedPaths = paths ?? new SheathPaths();
         var rootCommand = BuildRootCommand(resolvedOutput, resolvedPaths, out _);
+        return await InvokeAsync(rootCommand, args, resolvedOutput, invocationConfig, ct);
+    }
+
+    internal static async Task<int> InvokeAsync(
+        RootCommand rootCommand,
+        string[] args,
+        CliOutput output,
+        InvocationConfiguration? invocationConfig = null,
+        CancellationToken ct = default)
+    {
         var parseResult = rootCommand.Parse(args);
 
         InvocationConfiguration effectiveConfig = invocationConfig is null
@@ -42,17 +52,27 @@ internal static class Program
         }
         catch (CliCommandException ex)
         {
-            resolvedOutput.WriteError(ex.Message, ex.Hint);
+            output.WriteError(ex.Message, ex.Hint);
             return ex.ExitCode;
         }
-        catch (OperationCanceledException)
+        catch (Exception ex) when (ex is ArgumentException or ConfigDisambiguationRequiredException)
         {
-            resolvedOutput.WriteWarning("Operation cancelled.");
+            output.WriteError(ex.Message);
+            return ExitCodes.InvalidArguments;
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            output.WriteError(ex.Message);
+            return ExitCodes.PermissionDenied;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            output.WriteWarning("Operation cancelled.");
             return ExitCodes.GeneralError;
         }
-        catch (Exception ex) when (ex is InvalidDataException or JsonException)
+        catch (Exception ex)
         {
-            resolvedOutput.WriteError(ex.Message);
+            output.WriteError(ex.Message);
             return ExitCodes.GeneralError;
         }
     }

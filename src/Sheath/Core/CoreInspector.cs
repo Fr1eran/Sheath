@@ -46,6 +46,20 @@ internal readonly record struct CoreVersion(
             span = span[1..];
         }
 
+        int buildIdx = span.IndexOf('+');
+        if (buildIdx >= 0)
+        {
+            ReadOnlySpan<char> buildSpan = span[(buildIdx + 1)..];
+            if (HasEmptyDotIdentifier(buildSpan))
+            {
+                throw new FormatException(
+                    $"Invalid build metadata in version: '{rawVersion}'"
+                );
+            }
+
+            span = span[..buildIdx];
+        }
+
         string? preRelease = null;
         int preIdx = span.IndexOf('-');
         if (preIdx >= 0)

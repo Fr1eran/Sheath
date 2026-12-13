@@ -1,6 +1,5 @@
 using System.CommandLine;
 using System.Net;
-using System.Security.Cryptography;
 using System.Text;
 using Sheath.Cli;
 using Sheath.Core;
@@ -9,8 +8,8 @@ namespace Sheath.Tests;
 
 public sealed class ProfileCommandsTests : IDisposable
 {
-    private readonly string _tempRoot;
     private readonly SheathPaths _paths;
+    private readonly string _tempRoot;
 
     public ProfileCommandsTests()
     {
@@ -101,7 +100,7 @@ public sealed class ProfileCommandsTests : IDisposable
     public async Task AddLocalAndRemote_ValidationFailureReturnsExitCode3WithOutput()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        await SetupManagedCoreAsync("1.14.9", ct);
+        await TestCoreHelpers.SetupManagedCoreAsync(_paths, "1.14.9", ct);
         string localFile = await WriteSourceFileAsync("bad.json", "{broken", ct);
 
         var failRunner = new RecordingProcessRunner(
@@ -129,7 +128,7 @@ public sealed class ProfileCommandsTests : IDisposable
     public async Task AddUseListUpdateRemove_LifecycleAndExitCode1Cases()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        await SetupManagedCoreAsync("1.14.9", ct);
+        await TestCoreHelpers.SetupManagedCoreAsync(_paths, "1.14.9", ct);
 
         string localFile = await WriteSourceFileAsync("home.json", "{\"a\":1}", ct);
         var okRunner = new RecordingProcessRunner(new ProcessResult(0, string.Empty, string.Empty));
@@ -174,7 +173,8 @@ public sealed class ProfileCommandsTests : IDisposable
 
         CommandResult listResult = await InvokeAsync(["profile", "list"]);
         Assert.Equal(ExitCodes.Success, listResult.ExitCode);
-        Assert.Contains("* sub", listResult.Stdout, StringComparison.Ordinal);
+        Assert.Contains("sub", listResult.Stdout, StringComparison.Ordinal);
+        Assert.Contains("Active", listResult.Stdout, StringComparison.Ordinal);
         Assert.Contains("remote", listResult.Stdout, StringComparison.Ordinal);
         Assert.Contains("home", listResult.Stdout, StringComparison.Ordinal);
         Assert.Contains("local", listResult.Stdout, StringComparison.Ordinal);
@@ -280,40 +280,14 @@ public sealed class ProfileCommandsTests : IDisposable
             isolatedLocator,
             rawOutputStreamFactory));
 
-        ParseResult parseResult = root.Parse(args);
-        int exitCode = await parseResult.InvokeAsync(
+        int exitCode = await Program.InvokeAsync(
+            root,
+            args,
+            output,
             new InvocationConfiguration { Output = stdout, Error = stderr },
             TestContext.Current.CancellationToken);
 
-        if (parseResult.Errors.Count > 0)
-        {
-            exitCode = ExitCodes.InvalidArguments;
-        }
-
         return new CommandResult(exitCode, stdout.ToString(), stderr.ToString());
-    }
-
-    private async Task SetupManagedCoreAsync(string version, CancellationToken ct)
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        string versionDir = _paths.GetChannelVersionDir(CoreChannel.Stable, version);
-        Directory.CreateDirectory(versionDir);
-
-        string binaryPath = _paths.GetChannelVersionBinaryPath(CoreChannel.Stable, version);
-        byte[] dummyBytes = Encoding.UTF8.GetBytes($"dummy-{version}");
-        await File.WriteAllBytesAsync(binaryPath, dummyBytes, ct);
-        File.SetUnixFileMode(
-            binaryPath,
-            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-
-        string sha256 = Convert.ToHexStringLower(SHA256.HashData(dummyBytes));
-        var coreStore = new CoreStore(_paths);
-        await coreStore.RegisterInstalledAsync(CoreChannel.Stable, version, sha256, ct: ct);
-        await coreStore.ActivateAsync(CoreChannel.Stable, version, switchActiveChannel: true, ct: ct);
     }
 
     private async Task<string> WriteSourceFileAsync(
@@ -335,22 +309,4 @@ public sealed class ProfileCommandsTests : IDisposable
             })));
 
     private sealed record CommandResult(int ExitCode, string Stdout, string Stderr);
-
-    private sealed class RecordingProcessRunner(ProcessResult result) : IProcessRunner
-    {
-        public Task<ProcessResult> RunAsync(
-            string programName,
-            IReadOnlyList<string> arguments,
-            string? workingDirectory = null,
-            CancellationToken ct = default) => Task.FromResult(result);
-    }
-
-    private sealed class StubHttpMessageHandler(
-        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler
-    ) : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(
-            HttpRequestMessage request,
-            CancellationToken cancellationToken) => handler(request, cancellationToken);
-    }
 }

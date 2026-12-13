@@ -22,7 +22,7 @@ internal static class StoreHelper
         }
         catch
         {
-            TryDelete(tempPath);
+            TryDeleteFile(tempPath);
             throw;
         }
     }
@@ -43,7 +43,7 @@ internal static class StoreHelper
         }
         catch
         {
-            TryDelete(tempPath);
+            TryDeleteFile(tempPath);
             throw;
         }
     }
@@ -94,19 +94,6 @@ internal static class StoreHelper
             directoryUnixMode
         );
 
-    public static bool TryCopyReplace(string sourcePath, string destinationPath)
-    {
-        try
-        {
-            CopyReplace(sourcePath, destinationPath);
-            return true;
-        }
-        catch (Exception ex) when (ex is (IOException and not FileNotFoundException) or UnauthorizedAccessException)
-        {
-            return false;
-        }
-    }
-
     internal static void EnsureDirectory(string directoryPath, UnixFileMode? directoryUnixMode = null)
     {
         if (!OperatingSystem.IsWindows() && directoryUnixMode is { } dirMode)
@@ -142,7 +129,7 @@ internal static class StoreHelper
     }
 
 
-    internal static void TryDelete(string path)
+    internal static void TryDeleteFile(string path)
     {
         try
         {
@@ -150,6 +137,23 @@ internal static class StoreHelper
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
+        }
+    }
+
+    internal static bool TryDeleteDirectory(string path)
+    {
+        try
+        {
+            Directory.Delete(path, recursive: true);
+            return true;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 }

@@ -66,6 +66,10 @@ public sealed class CoreVersionTests : IDisposable
     [InlineData("1.14.0-.alpha")]
     [InlineData("1.14.0-alpha.")]
     [InlineData("1.14.0-alpha..1")]
+    [InlineData("1.14.0+")]
+    [InlineData("1.14.0+.build")]
+    [InlineData("1.14.0+build.")]
+    [InlineData("1.14.0+build..1")]
     public void Parse_InvalidVersions_ThrowsFormatException(string raw)
     {
         Assert.Throws<FormatException>(() => CoreVersion.Parse(raw));
@@ -84,6 +88,7 @@ public sealed class CoreVersionTests : IDisposable
         [
             "1.13.9",
             "1.14.0-1",
+            "1.14.0-Alpha",
             "1.14.0-alpha",
             "1.14.0-alpha.1",
             "1.14.0-alpha.2",
@@ -118,25 +123,11 @@ public sealed class CoreVersionTests : IDisposable
     }
 
     [Theory]
-    [InlineData("1.14.0-1", "1.14.0-alpha")]
-    [InlineData("1.14.0-alpha.1", "1.14.0-alpha.beta")]
-    [InlineData("1.14.0-Alpha", "1.14.0-alpha")]
-    [InlineData("1.14.0-alpha", "1.14.0-alpha.1")]
-    [InlineData("1.14.0-alpha.2", "1.14.0-alpha.10")]
-    [InlineData("1.14.0-rc.1", "1.14.0")]
-    public void CompareTo_PreReleaseRules_OrderCorrectly(string lower, string higher)
-    {
-        CoreVersion a = CoreVersion.Parse(lower);
-        CoreVersion b = CoreVersion.Parse(higher);
-
-        Assert.True(a.CompareTo(b) < 0, $"Expected {lower} < {higher}");
-        Assert.True(b.CompareTo(a) > 0, $"Expected {higher} > {lower}");
-    }
-
-    [Theory]
     [InlineData("v1.14.0", "V1.14.0")]
     [InlineData("v1.14.0", "1.14.0")]
-    public void CompareTo_VPrefix_HasZeroPrecedenceDifference(
+    [InlineData("1.14.9+dfsg", "1.14.9")]
+    [InlineData("1.14.9-rc.1+build.1", "1.14.9-rc.1+build.2")]
+    public void CompareTo_VPrefixAndBuildMetadata_HaveZeroPrecedenceDifference(
         string left,
         string right
     )
@@ -201,20 +192,5 @@ public sealed class CoreVersionTests : IDisposable
         string path = Path.Combine(_tempRoot, SheathPaths.CoreExecutableName);
         File.WriteAllBytes(path, "dummy-binary"u8.ToArray());
         return path;
-    }
-
-    private sealed class DelayedProcessRunner(TaskCompletionSource? started = null) : IProcessRunner
-    {
-        public async Task<ProcessResult> RunAsync(
-            string programName,
-            IReadOnlyList<string> arguments,
-            string? workingDirectory = null,
-            CancellationToken ct = default
-        )
-        {
-            started?.TrySetResult();
-            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
-            return new ProcessResult(0, string.Empty, string.Empty);
-        }
     }
 }

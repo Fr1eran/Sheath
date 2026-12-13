@@ -84,7 +84,7 @@ internal sealed class ProfileFetcher(
             }
             catch
             {
-                StoreHelper.TryDelete(destinationFilePath);
+                StoreHelper.TryDeleteFile(destinationFilePath);
                 throw;
             }
         }

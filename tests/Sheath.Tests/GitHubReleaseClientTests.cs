@@ -162,8 +162,86 @@ public sealed class GitHubReleaseClientTests : IDisposable
         Assert.False(selected.Draft);
         Assert.Single(handler.Requests);
         Assert.Equal(
-            "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=20",
+            "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=10",
             handler.Requests[0].RequestUri?.ToString());
+    }
+
+    [Fact]
+    public async Task GetLatestReleaseAsync_Unstable_FollowsNextLinkUpToFivePages()
+    {
+        GitHubReleaseDto[] stablePage =
+        [
+            new("v1.14.0", null, Prerelease: false, Draft: false, null, [])
+        ];
+        GitHubReleaseDto[] page5 =
+        [
+            new("v1.15.0-alpha.1", null, Prerelease: true, Draft: false, null, [])
+        ];
+
+        var handler = new FakeHttpMessageHandler(req =>
+        {
+            string url = req.RequestUri!.ToString();
+            int page = url.Contains("page=5", StringComparison.Ordinal) ? 5
+                : url.Contains("page=4", StringComparison.Ordinal) ? 4
+                : url.Contains("page=3", StringComparison.Ordinal) ? 3
+                : url.Contains("page=2", StringComparison.Ordinal) ? 2
+                : 1;
+
+            HttpResponseMessage resp = JsonResponse(JsonSerializer.Serialize(
+                page == 5 ? page5 : stablePage,
+                SheathJsonContext.Default.GitHubReleaseDtoArray));
+            if (page < 6)
+            {
+                resp.Headers.TryAddWithoutValidation(
+                    "Link",
+                    $"<https://api.github.com/repos/SagerNet/sing-box/releases?per_page=10&page={page + 1}>; rel=\"next\"");
+            }
+
+            return resp;
+        });
+
+        using var httpClient = new HttpClient(handler);
+        var client = new GitHubReleaseClient(httpClient);
+
+        GitHubReleaseDto selected = await client.GetLatestReleaseAsync(
+            CoreChannel.Unstable,
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal("v1.15.0-alpha.1", selected.TagName);
+        Assert.Equal(5, handler.Requests.Count);
+    }
+
+    [Fact]
+    public async Task GetLatestReleaseAsync_Unstable_StopsAfterFivePagesWhenNoPrereleaseFound()
+    {
+        GitHubReleaseDto[] stablePage =
+        [
+            new("v1.14.0", null, Prerelease: false, Draft: false, null, [])
+        ];
+
+        var handler = new FakeHttpMessageHandler(req =>
+        {
+            string url = req.RequestUri!.ToString();
+            int page = url.Contains("page=", StringComparison.Ordinal)
+                ? int.Parse(url[(url.LastIndexOf('=') + 1)..])
+                : 1;
+
+            HttpResponseMessage resp = JsonResponse(JsonSerializer.Serialize(
+                stablePage,
+                SheathJsonContext.Default.GitHubReleaseDtoArray));
+            resp.Headers.TryAddWithoutValidation(
+                "Link",
+                $"<https://api.github.com/repos/SagerNet/sing-box/releases?per_page=10&page={page + 1}>; rel=\"next\"");
+            return resp;
+        });
+
+        using var httpClient = new HttpClient(handler);
+        var client = new GitHubReleaseClient(httpClient);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            client.GetLatestReleaseAsync(CoreChannel.Unstable, TestContext.Current.CancellationToken));
+
+        Assert.Equal(5, handler.Requests.Count);
     }
 
     [Fact]
@@ -222,7 +300,7 @@ public sealed class GitHubReleaseClientTests : IDisposable
                 return JsonResponse(JsonSerializer.Serialize(stableDto, SheathJsonContext.Default.GitHubReleaseDto));
             }
 
-            if (url.Contains("?per_page=20", StringComparison.Ordinal))
+            if (url.Contains("?per_page=10", StringComparison.Ordinal))
             {
                 return JsonResponse(JsonSerializer.Serialize(unstableArray,
                     SheathJsonContext.Default.GitHubReleaseDtoArray));
@@ -425,22 +503,6 @@ public sealed class GitHubReleaseClientTests : IDisposable
             .ToArray();
 
         return new GitHubReleaseDto(tag, body, Prerelease: false, Draft: false, null, assets);
-    }
-
-    private sealed record RecordedRequest(Uri? RequestUri, AuthenticationHeaderValue? Authorization);
-
-    private sealed class FakeHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
-        : HttpMessageHandler
-    {
-        public List<RecordedRequest> Requests { get; } = [];
-
-        protected override Task<HttpResponseMessage> SendAsync(
-            HttpRequestMessage request,
-            CancellationToken cancellationToken)
-        {
-            Requests.Add(new RecordedRequest(request.RequestUri, request.Headers.Authorization));
-            return Task.FromResult(responder(request));
-        }
     }
 
     private sealed class RecordingProgress : IProgress<DownloadProgress>

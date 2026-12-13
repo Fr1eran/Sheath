@@ -104,8 +104,6 @@ internal sealed class ProfilesManifestDto
     RespectNullableAnnotations = true
 )]
 [JsonSerializable(typeof(SheathSettingsDto))]
-[JsonSerializable(typeof(CoreSettingsDto))]
-[JsonSerializable(typeof(Dictionary<string, CoreSettingsDto>))]
 [JsonSerializable(typeof(CoreManifestDto))]
 [JsonSerializable(typeof(GitHubReleaseDto))]
 [JsonSerializable(typeof(GitHubReleaseDto[]))]

@@ -1,6 +1,8 @@
 using System.CommandLine;
+using System.ComponentModel;
 using Sheath.Cli;
 using Sheath.Core;
+using Sheath.Orchestration;
 
 namespace Sheath.Tests;
 
@@ -178,14 +180,6 @@ public sealed class CliInfrastructureTests : IDisposable
     }
 
     [Fact]
-    public void BuildRootCommand_ParsesEmptyArgsWithoutErrors()
-    {
-        var parseResult = Program.BuildRootCommand().Parse([]);
-
-        Assert.Empty(parseResult.Errors);
-    }
-
-    [Fact]
     public async Task Program_RunAsync_BareCommand_PrintsSummaryAndReturnsZero()
     {
         using var stdout = new StringWriter();
@@ -310,5 +304,47 @@ public sealed class CliInfrastructureTests : IDisposable
 
         Assert.Equal(ExitCodes.GeneralError, exitCode);
         Assert.Contains("Operation cancelled.", stderr.ToString());
+    }
+
+    [Fact]
+    public async Task Program_InvokeAsync_MapsExceptionsToExpectedExitCodes()
+    {
+        static async Task<(int ExitCode, string Stderr)> InvokeThrowingAsync(Exception ex)
+        {
+            using var stdout = new StringWriter();
+            using var stderr = new StringWriter();
+            var output = new CliOutput(stdout, stderr, isInputRedirected: true);
+            var cmd = new Command("boom");
+            cmd.SetAction((_, _) => throw ex);
+            var root = new RootCommand { cmd };
+
+            int code = await Program.InvokeAsync(
+                root,
+                ["boom"],
+                output,
+                new InvocationConfiguration { Output = stdout, Error = stderr },
+                TestContext.Current.CancellationToken);
+
+            return (code, stderr.ToString());
+        }
+
+        (int permCode, string permErr) = await InvokeThrowingAsync(new UnauthorizedAccessException("denied"));
+        Assert.Equal(ExitCodes.PermissionDenied, permCode);
+        Assert.Contains("ERROR: denied", permErr);
+
+        (int disambigCode, string disambigErr) = await InvokeThrowingAsync(
+            new ConfigDisambiguationRequiredException([]));
+        Assert.Equal(ExitCodes.InvalidArguments, disambigCode);
+        Assert.Contains("ERROR:", disambigErr);
+
+        (int win32Code, string win32Err) = await InvokeThrowingAsync(new Win32Exception("exec failed"));
+        Assert.Equal(ExitCodes.GeneralError, win32Code);
+        Assert.Contains("ERROR: exec failed", win32Err);
+
+        (int tceCode, string tceErr) = await InvokeThrowingAsync(
+            new TaskCanceledException("The request was canceled due to the configured HttpClient.Timeout."));
+        Assert.Equal(ExitCodes.GeneralError, tceCode);
+        Assert.Contains("ERROR:", tceErr);
+        Assert.DoesNotContain("Operation cancelled.", tceErr);
     }
 }

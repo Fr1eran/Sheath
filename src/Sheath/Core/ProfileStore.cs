@@ -46,7 +46,14 @@ internal sealed class ProfileStore(SheathPaths paths, string coreId = SheathPath
         return manifest;
     }
 
-    public Task<ProfileEntryDto> ImportLocalAsync(
+    public async Task<ProfileEntryDto> ImportLocalAsync(
+        string name,
+        string sourceFilePath,
+        bool overwrite = false,
+        CancellationToken ct = default
+    ) => (await ImportLocalWithStatusAsync(name, sourceFilePath, overwrite, ct)).Entry;
+
+    internal Task<(ProfileEntryDto Entry, bool IsActive, bool AutoActivated)> ImportLocalWithStatusAsync(
         string name,
         string sourceFilePath,
         bool overwrite = false,
@@ -65,7 +72,16 @@ internal sealed class ProfileStore(SheathPaths paths, string coreId = SheathPath
         );
     }
 
-    public Task<ProfileEntryDto> SaveRemoteAsync(
+    public async Task<ProfileEntryDto> SaveRemoteAsync(
+        string name,
+        string stagingFilePath,
+        string sourceUrl,
+        string? extension = null,
+        bool overwrite = false,
+        CancellationToken ct = default
+    ) => (await SaveRemoteWithStatusAsync(name, stagingFilePath, sourceUrl, extension, overwrite, ct)).Entry;
+
+    internal Task<(ProfileEntryDto Entry, bool IsActive, bool AutoActivated)> SaveRemoteWithStatusAsync(
         string name,
         string stagingFilePath,
         string sourceUrl,
@@ -173,7 +189,7 @@ internal sealed class ProfileStore(SheathPaths paths, string coreId = SheathPath
         return (canonicalName, entry);
     }
 
-    public async Task<(string Name, ProfileEntryDto Entry)> RemoveAsync(
+    public async Task<(string Name, ProfileEntryDto Entry, bool WasActive)> RemoveAsync(
         string name,
         CancellationToken ct = default
     )
@@ -188,17 +204,30 @@ internal sealed class ProfileStore(SheathPaths paths, string coreId = SheathPath
         string filePath = paths.GetProfileFilePath(entry.FileName, coreId);
 
         manifest.Profiles.Remove(canonicalName);
-        if (string.Equals(manifest.ActiveProfile, canonicalName, StringComparison.OrdinalIgnoreCase))
+        bool wasActive = string.Equals(manifest.ActiveProfile, canonicalName, StringComparison.OrdinalIgnoreCase);
+        if (wasActive)
         {
             manifest.ActiveProfile = null;
         }
 
         await SaveManifestAsync(manifest, ct);
-        StoreHelper.TryDelete(filePath);
-        return (canonicalName, entry);
+        StoreHelper.TryDeleteFile(filePath);
+        return (canonicalName, entry, wasActive);
     }
 
-    private async Task<ProfileEntryDto> SaveFromFileAsync(
+    internal async Task<ProfileStatusRecord> FindRecordAsync(string name, CancellationToken ct = default)
+    {
+        string validatedName = ProfileName.Validate(name);
+        var manifest = await LoadManifestAsync(ct);
+        if (!TryFindEntry(manifest, validatedName, out string? canonicalName, out ProfileEntryDto? entry))
+        {
+            throw new KeyNotFoundException($"Profile '{validatedName}' does not exist.");
+        }
+
+        return BuildStatusRecord(canonicalName, entry, manifest.ActiveProfile);
+    }
+
+    private async Task<(ProfileEntryDto Entry, bool IsActive, bool AutoActivated)> SaveFromFileAsync(
         string name,
         string sourceFilePath,
         ProfileRemoteMetadataDto? remote,
@@ -245,7 +274,9 @@ internal sealed class ProfileStore(SheathPaths paths, string coreId = SheathPath
         manifest.Profiles.Remove(validatedName);
         manifest.Profiles[validatedName] = entry;
 
-        if (!hasActiveConfigured || wasActive)
+        bool autoActivated = !hasActiveConfigured;
+        bool isActive = autoActivated || wasActive;
+        if (isActive)
         {
             manifest.ActiveProfile = validatedName;
         }
@@ -257,7 +288,7 @@ internal sealed class ProfileStore(SheathPaths paths, string coreId = SheathPath
             DeleteSupersededFileIfNeeded(existing.FileName, fileName);
         }
 
-        return entry;
+        return (entry, isActive, autoActivated);
     }
 
     private void DeleteSupersededFileIfNeeded(string oldFileName, string newFileName)
@@ -269,7 +300,7 @@ internal sealed class ProfileStore(SheathPaths paths, string coreId = SheathPath
 
         if (!oldFileName.Equals(newFileName, comparison))
         {
-            StoreHelper.TryDelete(paths.GetProfileFilePath(oldFileName, coreId));
+            StoreHelper.TryDeleteFile(paths.GetProfileFilePath(oldFileName, coreId));
         }
     }
 
@@ -309,7 +340,7 @@ internal sealed class ProfileStore(SheathPaths paths, string coreId = SheathPath
             if (existing is not null)
             {
                 throw new InvalidOperationException(
-                    $"Profile '{existingKey}' already exists. Pass overwrite to replace it."
+                    $"Profile '{existingKey}' already exists. Pass '--force' to replace it."
                 );
             }
 
@@ -317,7 +348,7 @@ internal sealed class ProfileStore(SheathPaths paths, string coreId = SheathPath
             if (File.Exists(paths.GetProfileFilePath(fileName, coreId)))
             {
                 throw new InvalidOperationException(
-                    $"An unmanaged file '{fileName}' already exists on disk. Pass overwrite to replace it."
+                    $"An unmanaged file '{fileName}' already exists on disk. Pass '--force' to replace it."
                 );
             }
         }

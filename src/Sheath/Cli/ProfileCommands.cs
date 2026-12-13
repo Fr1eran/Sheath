@@ -1,6 +1,5 @@
 using System.CommandLine;
 using System.Globalization;
-using System.Text.Json;
 using Sheath.Core;
 using Sheath.Orchestration;
 using Spectre.Console;
@@ -61,7 +60,7 @@ internal static class ProfileCommands
             forceOption,
         };
 
-        command.SetAction((parseResult, ct) => ExecuteAsync(output, async token =>
+        command.SetAction(async (parseResult, token) =>
         {
             string? rawSource = parseResult.GetValue(sourceArg);
             if (string.IsNullOrWhiteSpace(rawSource))
@@ -76,16 +75,11 @@ internal static class ProfileCommands
                 source.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
                 || source.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
 
-            string? explicitName = GetOptionalNonEmptyOption(parseResult, nameOption);
+            string? explicitName = CliParsing.GetOptionalNonEmptyOption(parseResult, nameOption);
             string profileName = ResolveAddProfileName(source, isRemote, explicitName);
             bool overwrite = parseResult.GetValue(forceOption);
 
             var profileStore = new ProfileStore(paths);
-            ProfilesManifestDto beforeManifest = await profileStore.LoadManifestAsync(token);
-            bool willAutoActivate = string.IsNullOrWhiteSpace(beforeManifest.ActiveProfile);
-            bool isActiveAfter = willAutoActivate
-                || string.Equals(beforeManifest.ActiveProfile, profileName, StringComparison.OrdinalIgnoreCase);
-
             using HttpClient httpClient = httpClientFactory();
             ProfileManager manager = CreateManager(paths, profileStore, httpClient, processRunner, coreLocator);
 
@@ -102,20 +96,20 @@ internal static class ProfileCommands
 
             if (!result.IsSuccess)
             {
-                WriteValidationFailure(output, parseResult, result.CheckResult);
+                WriteValidationFailure(output, result.CheckResult);
                 return ExitCodes.ConfigCheckFailed;
             }
 
             WriteValidationWarningIfAny(output, result.CheckResult);
 
-            string activeNote = willAutoActivate ? " (activated)" : string.Empty;
+            string activeNote = result.AutoActivated ? " (activated)" : string.Empty;
             output.WriteSuccess($"Added profile '{profileName}'{activeNote}.");
             output.WriteInfo(
-                isActiveAfter
+                result.IsActive
                     ? $"Next: run 'sheath profile show {profileName}' to inspect it."
                     : $"Next: run 'sheath profile use {profileName}' to activate it.");
             return ExitCodes.Success;
-        }, ct));
+        });
 
         return command;
     }
@@ -124,7 +118,7 @@ internal static class ProfileCommands
     {
         var command = new Command("list", "List managed sing-box profiles");
 
-        command.SetAction((_, ct) => ExecuteAsync(output, async token =>
+        command.SetAction(async (_, token) =>
         {
             var profileStore = new ProfileStore(paths);
             IReadOnlyList<ProfileStatusRecord> items = await profileStore.ListAsync(token);
@@ -143,15 +137,16 @@ internal static class ProfileCommands
 
             foreach (ProfileStatusRecord item in items)
             {
-                string nameDisplay = item.IsActive ? $"* {item.Name}" : item.Name;
                 string typeDisplay = item.Entry.Remote is null ? "local" : "remote";
-                string statusDisplay = item.Exists ? "Ready" : "Missing";
+                string statusDisplay = item.IsActive
+                    ? (item.Exists ? "Active" : "Active, Missing")
+                    : (item.Exists ? "Ready" : "Missing");
                 string updatedDisplay = item.Entry.Remote is { } remote
                     ? remote.UpdatedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
                     : "-";
 
                 table.AddRow(
-                    Markup.Escape(nameDisplay),
+                    Markup.Escape(item.Name),
                     Markup.Escape(typeDisplay),
                     Markup.Escape(statusDisplay),
                     Markup.Escape(updatedDisplay));
@@ -159,7 +154,7 @@ internal static class ProfileCommands
 
             output.WriteTable(table);
             return ExitCodes.Success;
-        }, ct));
+        });
 
         return command;
     }
@@ -177,9 +172,9 @@ internal static class ProfileCommands
             nameArg,
         };
 
-        command.SetAction((parseResult, ct) => ExecuteAsync(output, async token =>
+        command.SetAction(async (parseResult, token) =>
         {
-            string? targetName = GetOptionalNonEmptyArgument(parseResult, nameArg);
+            string? targetName = CliParsing.GetOptionalNonEmptyArgument(parseResult, nameArg);
             var profileStore = new ProfileStore(paths);
 
             if (targetName is null)
@@ -211,7 +206,7 @@ internal static class ProfileCommands
             output.WriteSuccess($"Activated profile '{activatedName}'.");
             output.WriteInfo($"Next: run 'sheath profile show {activatedName}' to inspect it.");
             return ExitCodes.Success;
-        }, ct));
+        });
 
         return command;
     }
@@ -232,14 +227,13 @@ internal static class ProfileCommands
             nameArg,
         };
 
-        command.SetAction((parseResult, ct) => ExecuteAsync(output, async token =>
+        command.SetAction(async (parseResult, token) =>
         {
-            string? targetName = GetOptionalNonEmptyArgument(parseResult, nameArg);
+            string? targetName = CliParsing.GetOptionalNonEmptyArgument(parseResult, nameArg);
             bool assumeYes = parseResult.GetValue(yesOption);
             var profileStore = new ProfileStore(paths);
 
             string canonicalName;
-            bool wasActive;
             if (targetName is null)
             {
                 IReadOnlyList<ProfileStatusRecord> items = await profileStore.ListAsync(token);
@@ -258,22 +252,11 @@ internal static class ProfileCommands
                     token);
 
                 canonicalName = selected.Name;
-                wasActive = selected.IsActive;
             }
             else
             {
-                ProfilesManifestDto manifest = await profileStore.LoadManifestAsync(token);
-                string validated = ProfileName.Validate(targetName);
-                if (!ProfileStore.TryFindEntry(manifest, validated, out string? foundName, out _))
-                {
-                    throw new KeyNotFoundException($"Profile '{validated}' does not exist.");
-                }
-
-                canonicalName = foundName;
-                wasActive = string.Equals(
-                    manifest.ActiveProfile,
-                    canonicalName,
-                    StringComparison.OrdinalIgnoreCase);
+                ProfileStatusRecord record = await profileStore.FindRecordAsync(targetName, token);
+                canonicalName = record.Name;
             }
 
             bool confirmed = await output.PromptConfirmAsync(
@@ -289,7 +272,7 @@ internal static class ProfileCommands
                 return ExitCodes.Success;
             }
 
-            (string removedName, _) = await profileStore.RemoveAsync(canonicalName, token);
+            (string removedName, _, bool wasActive) = await profileStore.RemoveAsync(canonicalName, token);
             output.WriteSuccess($"Removed profile '{removedName}'.");
 
             if (wasActive)
@@ -299,7 +282,7 @@ internal static class ProfileCommands
             }
 
             return ExitCodes.Success;
-        }, ct));
+        });
 
         return command;
     }
@@ -335,7 +318,7 @@ internal static class ProfileCommands
             showUrlOption,
         };
 
-        command.SetAction((parseResult, ct) => ExecuteAsync(output, async token =>
+        command.SetAction(async (parseResult, token) =>
         {
             bool printPath = parseResult.GetValue(pathOption);
             bool printRaw = parseResult.GetValue(rawOption);
@@ -350,7 +333,7 @@ internal static class ProfileCommands
                     "Specify at most one output mode flag.");
             }
 
-            string? requestedName = GetOptionalNonEmptyArgument(parseResult, nameArg);
+            string? requestedName = CliParsing.GetOptionalNonEmptyArgument(parseResult, nameArg);
             var profileStore = new ProfileStore(paths);
 
             ProfileStatusRecord record = requestedName is not null
@@ -363,7 +346,7 @@ internal static class ProfileCommands
 
             if (printPath)
             {
-                await parseResult.InvocationConfiguration.Output.WriteLineAsync(record.FilePath);
+                output.WriteRawLine(record.FilePath);
                 return ExitCodes.Success;
             }
 
@@ -385,7 +368,7 @@ internal static class ProfileCommands
 
             WriteProfileDetails(output, record, showFullUrl);
             return ExitCodes.Success;
-        }, ct));
+        });
 
         return command;
     }
@@ -408,9 +391,9 @@ internal static class ProfileCommands
             nameArg,
         };
 
-        command.SetAction((parseResult, ct) => ExecuteAsync(output, async token =>
+        command.SetAction(async (parseResult, token) =>
         {
-            string? requestedName = GetOptionalNonEmptyArgument(parseResult, nameArg);
+            string? requestedName = CliParsing.GetOptionalNonEmptyArgument(parseResult, nameArg);
             var profileStore = new ProfileStore(paths);
 
             string targetName;
@@ -421,10 +404,10 @@ internal static class ProfileCommands
             else
             {
                 ProfileStatusRecord active = await profileStore.ResolveActiveAsync(token)
-                    ?? throw new CliCommandException(
-                        ExitCodes.InvalidArguments,
-                        "No active profile is set.",
-                        "Specify a profile name or run 'sheath profile use <name>' first.");
+                                             ?? throw new CliCommandException(
+                                                 ExitCodes.InvalidArguments,
+                                                 "No active profile is set.",
+                                                 "Specify a profile name or run 'sheath profile use <name>' first.");
                 targetName = active.Name;
             }
 
@@ -438,7 +421,7 @@ internal static class ProfileCommands
 
             if (!result.IsSuccess)
             {
-                WriteValidationFailure(output, parseResult, result.CheckResult);
+                WriteValidationFailure(output, result.CheckResult);
                 return ExitCodes.ConfigCheckFailed;
             }
 
@@ -446,7 +429,7 @@ internal static class ProfileCommands
             output.WriteSuccess($"Updated profile '{targetName}'.");
             output.WriteInfo($"Next: run 'sheath profile show {targetName}' to inspect details.");
             return ExitCodes.Success;
-        }, ct));
+        });
 
         return command;
     }
@@ -492,13 +475,13 @@ internal static class ProfileCommands
         bool showFullUrl)
     {
         long sizeBytes = new FileInfo(record.FilePath).Length;
-        var lines = new List<string>
+        var rows = new List<(string Key, string Value)>
         {
-            $"Name     : {record.Name}",
-            $"Active   : {(record.IsActive ? "yes" : "no")}",
-            $"Type     : {(record.Entry.Remote is null ? "local" : "remote")}",
-            $"Path     : {record.FilePath}",
-            $"Size     : {sizeBytes.ToString(CultureInfo.InvariantCulture)} bytes",
+            ("Name", record.Name),
+            ("Active", record.IsActive ? "yes" : "no"),
+            ("Type", record.Entry.Remote is null ? "local" : "remote"),
+            ("Path", record.FilePath),
+            ("Size", $"{sizeBytes.ToString(CultureInfo.InvariantCulture)} bytes"),
         };
 
         if (record.Entry.Remote is { } remote)
@@ -506,22 +489,11 @@ internal static class ProfileCommands
             string urlText = showFullUrl ? remote.Url : RedactUrl(remote.Url);
             string updatedText = remote.UpdatedAtUtc.ToLocalTime()
                 .ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
-            lines.Add($"URL      : {urlText}");
-            lines.Add($"Updated  : {updatedText}");
+            rows.Add(("URL", urlText));
+            rows.Add(("Updated", updatedText));
         }
 
-        if (output.IsInteractive)
-        {
-            var panel = new Panel(new Markup(string.Join(Environment.NewLine, lines.Select(Markup.Escape))))
-                .Header($"Profile: {Markup.Escape(record.Name)}");
-            output.WriteRenderable(panel);
-            return;
-        }
-
-        foreach (string line in lines)
-        {
-            output.WriteInfo(line);
-        }
+        output.WriteKeyValuePanel($"Profile: {record.Name}", rows);
     }
 
     internal static string RedactUrl(string rawUrl)
@@ -544,13 +516,12 @@ internal static class ProfileCommands
 
     private static void WriteValidationFailure(
         CliOutput output,
-        ParseResult parseResult,
         ConfigCheckResult checkResult)
     {
         output.WriteError("Configuration validation failed.");
         if (!string.IsNullOrWhiteSpace(checkResult.Output))
         {
-            parseResult.InvocationConfiguration.Error.WriteLine(checkResult.Output);
+            output.WriteErrorRawLine(checkResult.Output);
         }
     }
 
@@ -559,69 +530,6 @@ internal static class ProfileCommands
         if (!string.IsNullOrWhiteSpace(checkResult.Output))
         {
             output.WriteWarning(checkResult.Output);
-        }
-    }
-
-    private static string? GetOptionalNonEmptyArgument(
-        ParseResult parseResult,
-        Argument<string?> argument)
-    {
-        string? value = parseResult.GetValue(argument);
-        if (parseResult.GetResult(argument) is not null && string.IsNullOrWhiteSpace(value))
-        {
-            throw new CliCommandException(
-                ExitCodes.InvalidArguments,
-                $"Argument '{argument.Name}' cannot be empty.");
-        }
-
-        return value?.Trim();
-    }
-
-    private static string? GetOptionalNonEmptyOption(
-        ParseResult parseResult,
-        Option<string?> option)
-    {
-        string? value = parseResult.GetValue(option);
-        if (parseResult.GetResult(option) is not null && string.IsNullOrWhiteSpace(value))
-        {
-            throw new CliCommandException(
-                ExitCodes.InvalidArguments,
-                $"Option '{option.Name}' cannot be empty.");
-        }
-
-        return value?.Trim();
-    }
-
-    private static async Task<int> ExecuteAsync(
-        CliOutput output,
-        Func<CancellationToken, Task<int>> action,
-        CancellationToken ct)
-    {
-        try
-        {
-            return await action(ct);
-        }
-        catch (CliCommandException ex)
-        {
-            output.WriteError(ex.Message, ex.Hint);
-            return ex.ExitCode;
-        }
-        catch (ArgumentException ex)
-        {
-            output.WriteError(ex.Message);
-            return ExitCodes.InvalidArguments;
-        }
-        catch (Exception ex) when (
-            ex is KeyNotFoundException
-                or FileNotFoundException
-                or InvalidOperationException
-                or HttpRequestException
-                or TimeoutException
-                or InvalidDataException
-                or JsonException)
-        {
-            output.WriteError(ex.Message);
-            return ExitCodes.GeneralError;
         }
     }
 }

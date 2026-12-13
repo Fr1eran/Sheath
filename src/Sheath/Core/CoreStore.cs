@@ -2,12 +2,6 @@ using System.Text.Json;
 
 namespace Sheath.Core;
 
-internal enum CoreApplyOutcome
-{
-    Activated,
-    StageDueToFileLock,
-}
-
 internal sealed class CoreStore(SheathPaths paths, string coreId = SheathPaths.DefaultCoreId)
 {
     private string ManifestPath => paths.GetCoreManifestPath(coreId);
@@ -81,7 +75,7 @@ internal sealed class CoreStore(SheathPaths paths, string coreId = SheathPaths.D
     /// retaining the old version under <see cref="ChannelManifestDto.PreviousVersion"/>
     /// for downgrading.
     /// </summary>
-    public async Task<CoreApplyOutcome> ActivateAsync(
+    public async Task ActivateAsync(
         CoreChannel channel,
         string version,
         bool switchActiveChannel = false,
@@ -120,7 +114,6 @@ internal sealed class CoreStore(SheathPaths paths, string coreId = SheathPaths.D
         }
 
         await SaveManifestAsync(manifest, ct);
-        return CoreApplyOutcome.Activated;
     }
 
     /// <summary>
@@ -160,8 +153,8 @@ internal sealed class CoreStore(SheathPaths paths, string coreId = SheathPaths.D
         var pending = channelManifest.PendingVersion;
         try
         {
-            CoreApplyOutcome outcome = await ActivateAsync(channel, pending, ct: ct);
-            return outcome == CoreApplyOutcome.Activated ? (pending, null) : (null, null);
+            await ActivateAsync(channel, pending, ct: ct);
+            return (pending, null);
         }
         catch (Exception ex)
             when (ex
@@ -176,7 +169,7 @@ internal sealed class CoreStore(SheathPaths paths, string coreId = SheathPaths.D
         }
     }
 
-    public async Task<(string RestoredVersion, CoreApplyOutcome Outcome)> DowngradeAsync(
+    public async Task<string> DowngradeAsync(
         CoreChannel channel,
         CancellationToken ct = default
     )
@@ -191,8 +184,8 @@ internal sealed class CoreStore(SheathPaths paths, string coreId = SheathPaths.D
         }
 
         var previous = channelManifest.PreviousVersion;
-        var outcome = await ActivateAsync(channel, previous, ct: ct);
-        return (previous, outcome);
+        await ActivateAsync(channel, previous, ct: ct);
+        return previous;
     }
 
     public async Task<IReadOnlyList<string>> PruneChannelAsync(
@@ -258,11 +251,15 @@ internal sealed class CoreStore(SheathPaths paths, string coreId = SheathPaths.D
             return [.. targets.Select(kv => kv.Value.Version)];
         }
 
-        bool hadPrevious = channelManifest.PreviousVersion is not null;
-        channelManifest.PreviousVersion = null;
-
         List<string> removed = RemoveEntries(channel, channelManifest, targets);
-        if (removed.Count > 0 || hadPrevious)
+        bool clearedPrevious = false;
+        if (channelManifest.PreviousVersion is { } prev && !channelManifest.Versions.ContainsKey(prev))
+        {
+            channelManifest.PreviousVersion = null;
+            clearedPrevious = true;
+        }
+
+        if (removed.Count > 0 || clearedPrevious)
         {
             await SaveManifestAsync(manifest, ct);
         }
@@ -347,7 +344,7 @@ internal sealed class CoreStore(SheathPaths paths, string coreId = SheathPaths.D
         foreach (var (key, entry) in entries)
         {
             var versionDir = paths.GetChannelVersionDir(channel, entry.Version, coreId);
-            if (!TryDeleteDirectory(versionDir))
+            if (!StoreHelper.TryDeleteDirectory(versionDir))
             {
                 continue;
             }
@@ -357,23 +354,6 @@ internal sealed class CoreStore(SheathPaths paths, string coreId = SheathPaths.D
         }
 
         return removed;
-    }
-
-    private static bool TryDeleteDirectory(string path)
-    {
-        try
-        {
-            Directory.Delete(path, recursive: true);
-            return true;
-        }
-        catch (DirectoryNotFoundException)
-        {
-            return true;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return false;
-        }
     }
 
     private static HashSet<string> BuildProtectedSet(params string?[] versions)

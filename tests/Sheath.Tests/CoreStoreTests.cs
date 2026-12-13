@@ -44,8 +44,7 @@ public sealed class CoreStoreTests : IDisposable
             return;
         }
 
-        CoreApplyOutcome first = await _store.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
-        Assert.Equal(CoreApplyOutcome.Activated, first);
+        await _store.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
 
         string currentDir = _paths.GetChannelCurrentDir(CoreChannel.Stable);
         Assert.Equal(
@@ -54,8 +53,7 @@ public sealed class CoreStoreTests : IDisposable
         );
         Assert.True(File.Exists(_paths.GetChannelCurrentBinaryPath(CoreChannel.Stable)));
 
-        CoreApplyOutcome second = await _store.ActivateAsync(CoreChannel.Stable, "1.14.1", ct: ct);
-        Assert.Equal(CoreApplyOutcome.Activated, second);
+        await _store.ActivateAsync(CoreChannel.Stable, "1.14.1", ct: ct);
         Assert.Equal(
             _paths.GetChannelVersionDir(CoreChannel.Stable, "1.14.1"),
             new DirectoryInfo(currentDir).LinkTarget
@@ -213,13 +211,12 @@ public sealed class CoreStoreTests : IDisposable
         );
 
         await _store.ActivateAsync(CoreChannel.Stable, "1.14.1", ct: ct);
-        (string restored, CoreApplyOutcome outcome) = await _store.DowngradeAsync(
+        string restored = await _store.DowngradeAsync(
             CoreChannel.Stable,
             ct
         );
 
         Assert.Equal("1.14.0", restored);
-        Assert.Equal(CoreApplyOutcome.Activated, outcome);
 
         CoreManifestDto manifest = await _store.LoadManifestAsync(ct);
         Assert.Equal("1.14.0", manifest.Stable.CurrentVersion);
@@ -516,7 +513,7 @@ public sealed class CoreStoreTests : IDisposable
         CoreManifestDto updated = await _store.LoadManifestAsync(ct);
         Assert.Null(updated.Stable.Versions["1.14.1"].CompanionSha256);
         string savedJson = await File.ReadAllTextAsync(_paths.GetCoreManifestPath(), ct);
-        Assert.DoesNotContain("companion_sha256s", savedJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("companion_sha256", savedJson, StringComparison.Ordinal);
         using JsonDocument doc = JsonDocument.Parse(savedJson);
         Assert.Equal(1, doc.RootElement.GetProperty("schema_version").GetInt32());
     }

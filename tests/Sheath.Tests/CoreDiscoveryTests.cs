@@ -252,14 +252,4 @@ public sealed class CoreDiscoveryTests : IDisposable
 
         return filePath;
     }
-
-    private sealed class FakeProcessRunner(ProcessResult result) : IProcessRunner
-    {
-        public Task<ProcessResult> RunAsync(
-            string fileName,
-            IReadOnlyList<string> arguments,
-            string? workingDirectory = null,
-            CancellationToken cancellationToken = default
-        ) => Task.FromResult(result);
-    }
 }
