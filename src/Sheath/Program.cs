@@ -20,10 +20,9 @@ internal static class Program
         InvocationConfiguration? invocationConfig = null,
         CancellationToken ct = default)
     {
-        var resolvedOutput = output ?? new CliOutput();
-        var resolvedPaths = paths ?? new SheathPaths();
-        var rootCommand = BuildRootCommand(resolvedOutput, resolvedPaths, out _);
-        return await InvokeAsync(rootCommand, args, resolvedOutput, invocationConfig, ct);
+        var runtime = new SheathRuntime(paths, output);
+        var rootCommand = BuildRootCommand(runtime, out _);
+        return await InvokeAsync(rootCommand, args, runtime.Output, invocationConfig, ct);
     }
 
     internal static async Task<int> InvokeAsync(
@@ -78,11 +77,16 @@ internal static class Program
     }
 
     internal static RootCommand BuildRootCommand() =>
-        BuildRootCommand(new CliOutput(), new SheathPaths(), out _);
+        BuildRootCommand(new SheathRuntime(), out _);
 
     internal static RootCommand BuildRootCommand(
         CliOutput output,
         SheathPaths paths,
+        out Option<bool> yesOption) =>
+        BuildRootCommand(new SheathRuntime(paths, output), out yesOption);
+
+    internal static RootCommand BuildRootCommand(
+        SheathRuntime runtime,
         out Option<bool> yesOption)
     {
         yesOption = new Option<bool>("--yes", "-y")
@@ -95,13 +99,13 @@ internal static class Program
             "sheath - A cross-platform tool for managing sing-box cores and services")
         {
             yesOption,
-            CoreCommand.Build(paths, output, yesOption),
-            ProfileCommands.Build(paths, output, yesOption),
+            CoreCommand.Build(runtime, yesOption),
+            ProfileCommands.Build(runtime, yesOption),
         };
 
         rootCommand.SetAction(async (_, ct) =>
         {
-            var settings = await new SettingsStore(paths).LoadAsync(ct);
+            var settings = await runtime.SettingsStore.LoadAsync(ct);
             var mirrorDisplay = string.IsNullOrWhiteSpace(settings.GitHubMirrorUrl)
                 ? "direct (github.com)"
                 : settings.GitHubMirrorUrl;
@@ -109,10 +113,10 @@ internal static class Program
                 ? "system (PATH)"
                 : "managed";
 
-            output.WriteInfo("sheath - sing-box core and service manager");
-            output.WriteInfo($"Core mode : {modeDisplay}");
-            output.WriteInfo($"Mirror    : {mirrorDisplay}");
-            output.WriteInfo("Use --help to view available commands.");
+            runtime.Output.WriteInfo("sheath - sing-box core and service manager");
+            runtime.Output.WriteInfo($"Core mode : {modeDisplay}");
+            runtime.Output.WriteInfo($"Mirror    : {mirrorDisplay}");
+            runtime.Output.WriteInfo("Use --help to view available commands.");
             return ExitCodes.Success;
         });
 

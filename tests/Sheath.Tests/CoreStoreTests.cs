@@ -608,6 +608,78 @@ public sealed class CoreStoreTests : IDisposable
         Assert.Empty(mihomoManifest.Stable.Versions);
     }
 
+    [Fact]
+    public async Task CommitInstallAsync_RegistersActivatesAndPrunesAndRollsBackOnIntegrityFailure()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        for (int i = 0; i < 5; i++)
+        {
+            await InstallDummyVersionAsync(CoreChannel.Stable, $"1.14.{i}", $"v{i}", ct);
+            await Task.Delay(5, ct);
+        }
+
+        await _store.ActivateAsync(CoreChannel.Stable, "1.14.4", ct: ct);
+
+        // Prepare 1.14.5 on disk without registering it first
+        string binPath = _paths.GetChannelVersionBinaryPath(CoreChannel.Stable, "1.14.5");
+        Directory.CreateDirectory(Path.GetDirectoryName(binPath)!);
+        byte[] binBytes = "v5"u8.ToArray();
+        await File.WriteAllBytesAsync(binPath, binBytes, ct);
+        string binSha = Convert.ToHexStringLower(SHA256.HashData(binBytes));
+
+        // Wrong SHA must fail integrity before saving anything to manifest
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            _store.CommitInstallAsync(CoreChannel.Stable, "1.14.5", "0000", maxKeep: 5, ct: ct)
+        );
+        CoreManifestDto afterFailed = await _store.LoadManifestAsync(ct);
+        Assert.False(afterFailed.Stable.Versions.ContainsKey("1.14.5"));
+        Assert.Equal("1.14.4", afterFailed.Stable.CurrentVersion);
+
+        IReadOnlyList<string> pruned = await _store.CommitInstallAsync(
+            CoreChannel.Stable,
+            "1.14.5",
+            binSha,
+            switchActiveChannel: true,
+            maxKeep: 5,
+            ct: ct
+        );
+
+        Assert.Equal(["1.14.0"], pruned);
+        CoreManifestDto manifest = await _store.LoadManifestAsync(ct);
+        Assert.Equal(CoreChannel.Stable, manifest.ActiveChannel);
+        Assert.Equal("1.14.5", manifest.Stable.CurrentVersion);
+        Assert.Equal("1.14.4", manifest.Stable.PreviousVersion);
+        Assert.Equal(5, manifest.Stable.Versions.Count);
+        Assert.False(Directory.Exists(_paths.GetChannelVersionDir(CoreChannel.Stable, "1.14.0")));
+        Assert.Equal(
+            _paths.GetChannelVersionDir(CoreChannel.Stable, "1.14.5"),
+            new DirectoryInfo(_paths.GetChannelCurrentDir(CoreChannel.Stable)).LinkTarget
+        );
+    }
+
+    [Fact]
+    public async Task RegisterAndStagePendingAsync_RegistersAndSetsPendingVersion()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string binPath = _paths.GetChannelVersionBinaryPath(CoreChannel.Stable, "1.14.6");
+        Directory.CreateDirectory(Path.GetDirectoryName(binPath)!);
+        byte[] binBytes = "v6"u8.ToArray();
+        await File.WriteAllBytesAsync(binPath, binBytes, ct);
+        string binSha = Convert.ToHexStringLower(SHA256.HashData(binBytes));
+
+        await _store.RegisterAndStagePendingAsync(CoreChannel.Stable, "1.14.6", binSha, ct: ct);
+
+        CoreManifestDto manifest = await _store.LoadManifestAsync(ct);
+        Assert.True(manifest.Stable.Versions.ContainsKey("1.14.6"));
+        Assert.Equal("1.14.6", manifest.Stable.PendingVersion);
+        Assert.Null(manifest.Stable.CurrentVersion);
+    }
+
     private async Task InstallDummyVersionAsync(
         CoreChannel channel,
         string version,

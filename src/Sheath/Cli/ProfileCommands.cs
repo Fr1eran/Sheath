@@ -8,37 +8,22 @@ namespace Sheath.Cli;
 
 internal static class ProfileCommands
 {
-    public static Command Build(
-        SheathPaths paths,
-        CliOutput output,
-        Option<bool> yesOption,
-        Func<HttpClient>? httpClientFactory = null,
-        IProcessRunner? processRunner = null,
-        CoreLocator? coreLocator = null,
-        Func<Stream>? rawOutputStreamFactory = null)
+    public static Command Build(SheathRuntime runtime, Option<bool> yesOption)
     {
-        Func<HttpClient> resolvedHttpFactory = httpClientFactory ?? ProfileFetcher.CreateHttpClient;
-        IProcessRunner resolvedProcessRunner = processRunner ?? new ProcessRunner();
-
         var profileCommand = new Command("profile", "Manage sing-box profiles and subscriptions")
         {
-            BuildAddCommand(paths, output, resolvedHttpFactory, resolvedProcessRunner, coreLocator),
-            BuildListCommand(paths, output),
-            BuildUseCommand(paths, output),
-            BuildRemoveCommand(paths, output, yesOption),
-            BuildShowCommand(paths, output, rawOutputStreamFactory),
-            BuildUpdateCommand(paths, output, resolvedHttpFactory, resolvedProcessRunner, coreLocator),
+            BuildAddCommand(runtime),
+            BuildListCommand(runtime),
+            BuildUseCommand(runtime),
+            BuildRemoveCommand(runtime, yesOption),
+            BuildShowCommand(runtime),
+            BuildUpdateCommand(runtime),
         };
 
         return profileCommand;
     }
 
-    private static Command BuildAddCommand(
-        SheathPaths paths,
-        CliOutput output,
-        Func<HttpClient> httpClientFactory,
-        IProcessRunner processRunner,
-        CoreLocator? coreLocator)
+    private static Command BuildAddCommand(SheathRuntime runtime)
     {
         var sourceArg = new Argument<string>("source")
         {
@@ -79,15 +64,14 @@ internal static class ProfileCommands
             string profileName = ResolveAddProfileName(source, isRemote, explicitName);
             bool overwrite = parseResult.GetValue(forceOption);
 
-            var profileStore = new ProfileStore(paths);
-            using HttpClient httpClient = httpClientFactory();
-            ProfileManager manager = CreateManager(paths, profileStore, httpClient, processRunner, coreLocator);
+            using HttpClient httpClient = runtime.ProfileHttpClientFactory();
+            ProfileManager manager = CreateManager(runtime, httpClient);
 
             string statusMessage = isRemote
                 ? $"Fetching and validating '{profileName}'..."
                 : $"Validating '{profileName}'...";
 
-            ProfileOperationResult result = await output.RunStatusAsync(
+            ProfileOperationResult result = await runtime.Output.RunStatusAsync(
                 statusMessage,
                 (_, statusCt) => isRemote
                     ? manager.AddRemoteAsync(profileName, source, overwrite, statusCt)
@@ -96,15 +80,15 @@ internal static class ProfileCommands
 
             if (!result.IsSuccess)
             {
-                WriteValidationFailure(output, result.CheckResult);
+                WriteValidationFailure(runtime.Output, result.CheckResult);
                 return ExitCodes.ConfigCheckFailed;
             }
 
-            WriteValidationWarningIfAny(output, result.CheckResult);
+            WriteValidationWarningIfAny(runtime.Output, result.CheckResult);
 
             string activeNote = result.AutoActivated ? " (activated)" : string.Empty;
-            output.WriteSuccess($"Added profile '{profileName}'{activeNote}.");
-            output.WriteInfo(
+            runtime.Output.WriteSuccess($"Added profile '{profileName}'{activeNote}.");
+            runtime.Output.WriteInfo(
                 result.IsActive
                     ? $"Next: run 'sheath profile show {profileName}' to inspect it."
                     : $"Next: run 'sheath profile use {profileName}' to activate it.");
@@ -114,18 +98,17 @@ internal static class ProfileCommands
         return command;
     }
 
-    private static Command BuildListCommand(SheathPaths paths, CliOutput output)
+    private static Command BuildListCommand(SheathRuntime runtime)
     {
         var command = new Command("list", "List managed sing-box profiles");
 
         command.SetAction(async (_, token) =>
         {
-            var profileStore = new ProfileStore(paths);
-            IReadOnlyList<ProfileStatusRecord> items = await profileStore.ListAsync(token);
+            IReadOnlyList<ProfileStatusRecord> items = await runtime.ProfileStore.ListAsync(token);
 
             if (items.Count == 0)
             {
-                output.WriteInfo("No profiles found. Run 'sheath profile add <path|url>' to add one.");
+                runtime.Output.WriteInfo("No profiles found. Run 'sheath profile add <path|url>' to add one.");
                 return ExitCodes.Success;
             }
 
@@ -152,14 +135,14 @@ internal static class ProfileCommands
                     Markup.Escape(updatedDisplay));
             }
 
-            output.WriteTable(table);
+            runtime.Output.WriteTable(table);
             return ExitCodes.Success;
         });
 
         return command;
     }
 
-    private static Command BuildUseCommand(SheathPaths paths, CliOutput output)
+    private static Command BuildUseCommand(SheathRuntime runtime)
     {
         var nameArg = new Argument<string?>("name")
         {
@@ -175,13 +158,12 @@ internal static class ProfileCommands
         command.SetAction(async (parseResult, token) =>
         {
             string? targetName = CliParsing.GetOptionalNonEmptyArgument(parseResult, nameArg);
-            var profileStore = new ProfileStore(paths);
 
             if (targetName is null)
             {
                 List<ProfileStatusRecord> available =
                 [
-                    .. (await profileStore.ListAsync(token)).Where(static r => r.Exists)
+                    .. (await runtime.ProfileStore.ListAsync(token)).Where(static r => r.Exists)
                 ];
 
                 if (available.Count == 0)
@@ -192,7 +174,7 @@ internal static class ProfileCommands
                         "Run 'sheath profile add <path|url>' to import one first.");
                 }
 
-                ProfileStatusRecord selected = await output.PromptSelectAsync(
+                ProfileStatusRecord selected = await runtime.Output.PromptSelectAsync(
                     "Select a profile to activate:",
                     available,
                     "Pass a profile name: 'sheath profile use <name>'.",
@@ -202,9 +184,9 @@ internal static class ProfileCommands
                 targetName = selected.Name;
             }
 
-            (string activatedName, _) = await profileStore.SetActiveAsync(targetName, token);
-            output.WriteSuccess($"Activated profile '{activatedName}'.");
-            output.WriteInfo($"Next: run 'sheath profile show {activatedName}' to inspect it.");
+            (string activatedName, _) = await runtime.ProfileStore.SetActiveAsync(targetName, token);
+            runtime.Output.WriteSuccess($"Activated profile '{activatedName}'.");
+            runtime.Output.WriteInfo($"Next: run 'sheath profile show {activatedName}' to inspect it.");
             return ExitCodes.Success;
         });
 
@@ -212,8 +194,7 @@ internal static class ProfileCommands
     }
 
     private static Command BuildRemoveCommand(
-        SheathPaths paths,
-        CliOutput output,
+        SheathRuntime runtime,
         Option<bool> yesOption)
     {
         var nameArg = new Argument<string?>("name")
@@ -231,12 +212,11 @@ internal static class ProfileCommands
         {
             string? targetName = CliParsing.GetOptionalNonEmptyArgument(parseResult, nameArg);
             bool assumeYes = parseResult.GetValue(yesOption);
-            var profileStore = new ProfileStore(paths);
 
             string canonicalName;
             if (targetName is null)
             {
-                IReadOnlyList<ProfileStatusRecord> items = await profileStore.ListAsync(token);
+                IReadOnlyList<ProfileStatusRecord> items = await runtime.ProfileStore.ListAsync(token);
                 if (items.Count == 0)
                 {
                     throw new CliCommandException(
@@ -244,7 +224,7 @@ internal static class ProfileCommands
                         "No profiles found to remove.");
                 }
 
-                ProfileStatusRecord selected = await output.PromptSelectAsync(
+                ProfileStatusRecord selected = await runtime.Output.PromptSelectAsync(
                     "Select a profile to remove:",
                     items,
                     "Pass a profile name: 'sheath profile remove <name>'.",
@@ -255,11 +235,11 @@ internal static class ProfileCommands
             }
             else
             {
-                ProfileStatusRecord record = await profileStore.FindRecordAsync(targetName, token);
+                ProfileStatusRecord record = await runtime.ProfileStore.FindRecordAsync(targetName, token);
                 canonicalName = record.Name;
             }
 
-            bool confirmed = await output.PromptConfirmAsync(
+            bool confirmed = await runtime.Output.PromptConfirmAsync(
                 $"Remove profile '{canonicalName}'?",
                 assumeYes,
                 "Pass '--yes' ('-y') to confirm removal in non-interactive mode.",
@@ -268,16 +248,16 @@ internal static class ProfileCommands
 
             if (!confirmed)
             {
-                output.WriteInfo("Removal cancelled.");
+                runtime.Output.WriteInfo("Removal cancelled.");
                 return ExitCodes.Success;
             }
 
-            (string removedName, _, bool wasActive) = await profileStore.RemoveAsync(canonicalName, token);
-            output.WriteSuccess($"Removed profile '{removedName}'.");
+            (string removedName, _, bool wasActive) = await runtime.ProfileStore.RemoveAsync(canonicalName, token);
+            runtime.Output.WriteSuccess($"Removed profile '{removedName}'.");
 
             if (wasActive)
             {
-                output.WriteWarning(
+                runtime.Output.WriteWarning(
                     "Active profile was cleared; no profile is currently active. Run 'sheath profile use <name>' to select another.");
             }
 
@@ -287,10 +267,7 @@ internal static class ProfileCommands
         return command;
     }
 
-    private static Command BuildShowCommand(
-        SheathPaths paths,
-        CliOutput output,
-        Func<Stream>? rawOutputStreamFactory)
+    private static Command BuildShowCommand(SheathRuntime runtime)
     {
         var nameArg = new Argument<string?>("name")
         {
@@ -334,11 +311,10 @@ internal static class ProfileCommands
             }
 
             string? requestedName = CliParsing.GetOptionalNonEmptyArgument(parseResult, nameArg);
-            var profileStore = new ProfileStore(paths);
 
             ProfileStatusRecord record = requestedName is not null
-                ? await profileStore.GetAsync(requestedName, token)
-                : await profileStore.ResolveActiveAsync(token)
+                ? await runtime.ProfileStore.GetAsync(requestedName, token)
+                : await runtime.ProfileStore.ResolveActiveAsync(token)
                   ?? throw new CliCommandException(
                       ExitCodes.InvalidArguments,
                       "No active profile is set.",
@@ -346,14 +322,14 @@ internal static class ProfileCommands
 
             if (printPath)
             {
-                output.WriteRawLine(record.FilePath);
+                runtime.Output.WriteRawLine(record.FilePath);
                 return ExitCodes.Success;
             }
 
             if (printRaw)
             {
                 await using FileStream source = File.OpenRead(record.FilePath);
-                Stream rawOut = rawOutputStreamFactory?.Invoke() ?? Console.OpenStandardOutput();
+                Stream rawOut = runtime.RawOutputStreamFactory?.Invoke() ?? Console.OpenStandardOutput();
                 await source.CopyToAsync(rawOut, token);
                 await rawOut.FlushAsync(token);
                 return ExitCodes.Success;
@@ -366,19 +342,14 @@ internal static class ProfileCommands
                     $"Profile '{record.Name}' is a local profile and has no remote URL.");
             }
 
-            WriteProfileDetails(output, record, showFullUrl);
+            WriteProfileDetails(runtime.Output, record, showFullUrl);
             return ExitCodes.Success;
         });
 
         return command;
     }
 
-    private static Command BuildUpdateCommand(
-        SheathPaths paths,
-        CliOutput output,
-        Func<HttpClient> httpClientFactory,
-        IProcessRunner processRunner,
-        CoreLocator? coreLocator)
+    private static Command BuildUpdateCommand(SheathRuntime runtime)
     {
         var nameArg = new Argument<string?>("name")
         {
@@ -394,7 +365,6 @@ internal static class ProfileCommands
         command.SetAction(async (parseResult, token) =>
         {
             string? requestedName = CliParsing.GetOptionalNonEmptyArgument(parseResult, nameArg);
-            var profileStore = new ProfileStore(paths);
 
             string targetName;
             if (requestedName is not null)
@@ -403,7 +373,7 @@ internal static class ProfileCommands
             }
             else
             {
-                ProfileStatusRecord active = await profileStore.ResolveActiveAsync(token)
+                ProfileStatusRecord active = await runtime.ProfileStore.ResolveActiveAsync(token)
                                              ?? throw new CliCommandException(
                                                  ExitCodes.InvalidArguments,
                                                  "No active profile is set.",
@@ -411,40 +381,35 @@ internal static class ProfileCommands
                 targetName = active.Name;
             }
 
-            using HttpClient httpClient = httpClientFactory();
-            ProfileManager manager = CreateManager(paths, profileStore, httpClient, processRunner, coreLocator);
+            using HttpClient httpClient = runtime.ProfileHttpClientFactory();
+            ProfileManager manager = CreateManager(runtime, httpClient);
 
-            ProfileOperationResult result = await output.RunStatusAsync(
+            ProfileOperationResult result = await runtime.Output.RunStatusAsync(
                 $"Updating profile '{targetName}'...",
                 (_, statusCt) => manager.UpdateAsync(targetName, statusCt),
                 token);
 
             if (!result.IsSuccess)
             {
-                WriteValidationFailure(output, result.CheckResult);
+                WriteValidationFailure(runtime.Output, result.CheckResult);
                 return ExitCodes.ConfigCheckFailed;
             }
 
-            WriteValidationWarningIfAny(output, result.CheckResult);
-            output.WriteSuccess($"Updated profile '{targetName}'.");
-            output.WriteInfo($"Next: run 'sheath profile show {targetName}' to inspect details.");
+            WriteValidationWarningIfAny(runtime.Output, result.CheckResult);
+            runtime.Output.WriteSuccess($"Updated profile '{targetName}'.");
+            runtime.Output.WriteInfo($"Next: run 'sheath profile show {targetName}' to inspect details.");
             return ExitCodes.Success;
         });
 
         return command;
     }
 
-    private static ProfileManager CreateManager(
-        SheathPaths paths,
-        ProfileStore profileStore,
-        HttpClient httpClient,
-        IProcessRunner processRunner,
-        CoreLocator? coreLocator)
+    private static ProfileManager CreateManager(SheathRuntime runtime, HttpClient httpClient)
     {
         var fetcher = new ProfileFetcher(httpClient);
-        var checker = new SingBoxConfigChecker(processRunner);
-        var resolver = coreLocator is null ? null : new CoreBinaryResolver(paths, coreLocator);
-        return new ProfileManager(paths, profileStore, fetcher, checker, resolver);
+        var checker = new SingBoxConfigChecker(runtime.ProcessRunner);
+        var resolver = new CoreBinaryResolver(runtime.Paths, runtime.CoreLocator);
+        return new ProfileManager(runtime.Paths, runtime.ProfileStore, fetcher, checker, resolver);
     }
 
     private static string ResolveAddProfileName(string source, bool isRemote, string? explicitName)

@@ -270,15 +270,15 @@ public sealed class ProfileCommandsTests : IDisposable
         var yesOption = new Option<bool>("--yes", "-y") { Recursive = true };
         var root = new RootCommand { yesOption };
         var isolatedLocator = new CoreLocator(_paths, pathOverride: string.Empty, defaultCandidatesOverride: []);
+        var runtime = new SheathRuntime(
+            paths: _paths,
+            output: output,
+            processRunner: processRunner,
+            profileHttpClientFactory: httpClientFactory,
+            coreLocator: isolatedLocator,
+            rawOutputStreamFactory: rawOutputStreamFactory);
 
-        root.Add(ProfileCommands.Build(
-            _paths,
-            output,
-            yesOption,
-            httpClientFactory,
-            processRunner,
-            isolatedLocator,
-            rawOutputStreamFactory));
+        root.Add(ProfileCommands.Build(runtime, yesOption));
 
         int exitCode = await Program.InvokeAsync(
             root,

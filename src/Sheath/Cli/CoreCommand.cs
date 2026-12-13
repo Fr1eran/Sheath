@@ -1,6 +1,7 @@
 using System.CommandLine;
 using System.Globalization;
 using Sheath.Core;
+using Sheath.Orchestration;
 using Spectre.Console;
 
 namespace Sheath.Cli;
@@ -10,38 +11,23 @@ internal static class CoreCommand
     private const string ApplyNowChoice = "Apply now (activate immediately)";
     private const string DeferChoice = "Defer (stage as pending for next run/re-pin)";
 
-    public static Command Build(
-        SheathPaths paths,
-        CliOutput output,
-        Option<bool> yesOption,
-        Func<HttpClient>? httpClientFactory = null,
-        Func<string?>? tokenResolver = null,
-        IProcessRunner? processRunner = null)
+    public static Command Build(SheathRuntime runtime, Option<bool> yesOption)
     {
-        Func<HttpClient> resolvedHttpFactory = httpClientFactory ?? GitHubReleaseClient.CreateHttpClient;
-        Func<string?> resolvedTokenResolver = tokenResolver ?? (() => GitHubReleaseClient.ResolveGitHubToken());
-        IProcessRunner resolvedProcessRunner = processRunner ?? new ProcessRunner();
-
         var coreCommand = new Command("core", "Manage sing-box core binaries and channels")
         {
-            BuildInstallCommand(paths, output, resolvedHttpFactory, resolvedTokenResolver, resolvedProcessRunner),
-            BuildUpgradeCommand(paths, output, resolvedHttpFactory, resolvedTokenResolver, resolvedProcessRunner),
-            BuildListCommand(paths, output),
-            BuildUseCommand(paths, output),
-            BuildVerifyCommand(paths, output, resolvedProcessRunner),
-            BuildDowngradeCommand(paths, output),
-            BuildCleanupCommand(paths, output, yesOption),
+            BuildInstallCommand(runtime),
+            BuildUpgradeCommand(runtime),
+            BuildListCommand(runtime),
+            BuildUseCommand(runtime),
+            BuildVerifyCommand(runtime),
+            BuildDowngradeCommand(runtime),
+            BuildCleanupCommand(runtime, yesOption),
         };
 
         return coreCommand;
     }
 
-    private static Command BuildInstallCommand(
-        SheathPaths paths,
-        CliOutput output,
-        Func<HttpClient> httpClientFactory,
-        Func<string?> tokenResolver,
-        IProcessRunner processRunner)
+    private static Command BuildInstallCommand(SheathRuntime runtime)
     {
         var versionArg = new Argument<string?>("version")
         {
@@ -73,135 +59,71 @@ internal static class CoreCommand
                 parseResult.GetValue(stableOption),
                 parseResult.GetValue(unstableOption));
             string? rawVersion = CliParsing.GetOptionalNonEmptyArgument(parseResult, versionArg);
-            string? normalizedVersion = rawVersion is not null ? NormalizeVersion(rawVersion) : null;
             string? mirror = CliParsing.GetOptionalNonEmptyOption(parseResult, mirrorOption);
             bool noMirror = parseResult.GetValue(noMirrorOption);
             bool reinstall = parseResult.GetValue(reinstallOption);
 
-            var settingsStore = new SettingsStore(paths);
-            SheathSettingsDto settings = await settingsStore.LoadAsync(token);
-            bool preferSystemCore = SettingsStore.GetPreferSystemCore(settings);
-            string? effectiveMirror = SettingsStore.ResolveEffectiveMirrorUrl(mirror, noMirror, settings);
+            CoreManager manager = CreateManager(runtime);
 
-            var coreStore = new CoreStore(paths);
-            CoreManifestDto manifest = await coreStore.LoadManifestAsync(token);
-            bool isFreshEnvironment =
-                manifest.Stable.Versions.Count == 0
-                && manifest.Unstable.Versions.Count == 0;
-
-            if (normalizedVersion is not null)
+            CoreInstallResult? cachedResult = await manager.TryActivateCachedInstallAsync(
+                rawVersion,
+                requestedChannel,
+                reinstall,
+                token);
+            if (cachedResult is not null)
             {
-                if (!reinstall && TryFindCachedChannel(manifest, normalizedVersion, requestedChannel,
-                        out CoreChannel cachedChannel))
-                {
-                    return await ActivateCachedVersionAsync(
-                        output,
-                        coreStore,
-                        settingsStore,
-                        manifest,
-                        cachedChannel,
-                        normalizedVersion,
-                        switchActiveChannel: isFreshEnvironment,
-                        activeChannelAfter: isFreshEnvironment ? cachedChannel : manifest.ActiveChannel,
-                        preferSystemCore,
-                        token);
-                }
+                ReportInstallActivation(runtime.Output, cachedResult);
+                return ExitCodes.Success;
             }
 
-            using HttpClient httpClient = httpClientFactory();
-            var releaseClient = new GitHubReleaseClient(httpClient, tokenResolver());
-            var inspector = new CoreInspector(processRunner);
+            using HttpClient httpClient = runtime.GitHubHttpClientFactory();
+            var releaseClient = new GitHubReleaseClient(httpClient, runtime.TokenResolver());
 
-            CoreChannel targetChannel;
-            GitHubReleaseDto release;
+            string statusMessage = rawVersion is not null
+                ? $"Fetching release {CoreManager.NormalizeVersion(rawVersion)}..."
+                : "Fetching latest release...";
 
-            if (normalizedVersion is not null)
+            CoreInstallPlan plan = await runtime.Output.RunStatusAsync(
+                statusMessage,
+                (_, innerCt) => manager.ResolveInstallReleaseAsync(
+                    releaseClient,
+                    rawVersion,
+                    requestedChannel,
+                    mirror,
+                    noMirror,
+                    reinstall,
+                    innerCt),
+                token);
+
+            CoreInstallResult result;
+            if (plan.AlreadyCached)
             {
-                release = await output.RunStatusAsync(
-                    $"Fetching release {normalizedVersion}...",
-                    (_, innerCt) => releaseClient.GetReleaseAsync(normalizedVersion, innerCt),
-                    token);
-
-                if (release.Draft)
-                {
-                    throw new InvalidDataException(
-                        $"Release '{release.TagName}' is a draft release and cannot be installed.");
-                }
-
-                if (requestedChannel is { } explicitChannel)
-                {
-                    EnsureReleaseMatchesChannel(release, explicitChannel);
-                    targetChannel = explicitChannel;
-                }
-                else
-                {
-                    targetChannel = release.Prerelease ? CoreChannel.Unstable : CoreChannel.Stable;
-                }
+                result = await manager.ExecuteInstallAsync(releaseClient, plan, progress: null, token);
             }
             else
             {
-                targetChannel = requestedChannel ?? manifest.ActiveChannel;
-                string channelLabel = SheathPaths.GetChannelFolderName(targetChannel);
-                release = await output.RunStatusAsync(
-                    $"Fetching latest {channelLabel} release...",
-                    (_, innerCt) => releaseClient.GetLatestReleaseAsync(targetChannel, innerCt),
+                result = null!;
+                await runtime.Output.RunProgressAsync(
+                    $"Downloading {plan.Asset.AssetName}...",
+                    async (progress, innerCt) =>
+                    {
+                        result = await manager.ExecuteInstallAsync(
+                            releaseClient,
+                            plan,
+                            new DirectDownloadProgress(progress),
+                            innerCt);
+                    },
                     token);
             }
 
-            ResolvedReleaseAsset asset = GitHubReleaseClient.ResolvePlatformAsset(release, effectiveMirror);
-
-            if (!reinstall && HasInstalledVersion(manifest.GetChannel(targetChannel), asset.Version))
-            {
-                return await ActivateCachedVersionAsync(
-                    output,
-                    coreStore,
-                    settingsStore,
-                    manifest,
-                    targetChannel,
-                    asset.Version,
-                    switchActiveChannel: isFreshEnvironment,
-                    activeChannelAfter: isFreshEnvironment ? targetChannel : manifest.ActiveChannel,
-                    preferSystemCore,
-                    token);
-            }
-
-            await DownloadInspectAndRegisterAsync(
-                paths,
-                output,
-                releaseClient,
-                coreStore,
-                inspector,
-                targetChannel,
-                asset,
-                token);
-
-            await ActivateAndPruneAsync(
-                coreStore,
-                settingsStore,
-                targetChannel,
-                asset.Version,
-                switchActiveChannel: isFreshEnvironment,
-                token);
-
-            ReportInstallActivation(
-                output,
-                targetChannel,
-                isFreshEnvironment ? targetChannel : manifest.ActiveChannel,
-                asset.Version,
-                alreadyCached: false,
-                preferSystemCore);
+            ReportInstallActivation(runtime.Output, result);
             return ExitCodes.Success;
         });
 
         return command;
     }
 
-    private static Command BuildUpgradeCommand(
-        SheathPaths paths,
-        CliOutput output,
-        Func<HttpClient> httpClientFactory,
-        Func<string?> tokenResolver,
-        IProcessRunner processRunner)
+    private static Command BuildUpgradeCommand(SheathRuntime runtime)
     {
         var stableOption = CreateStableOption("Upgrade the stable channel");
         var unstableOption = CreateUnstableOption("Upgrade the unstable channel");
@@ -244,120 +166,83 @@ internal static class CoreCommand
             string? mirror = CliParsing.GetOptionalNonEmptyOption(parseResult, mirrorOption);
             bool noMirror = parseResult.GetValue(noMirrorOption);
 
-            var settingsStore = new SettingsStore(paths);
-            SheathSettingsDto settings = await settingsStore.LoadAsync(token);
-            bool preferSystemCore = SettingsStore.GetPreferSystemCore(settings);
-            string? effectiveMirror = SettingsStore.ResolveEffectiveMirrorUrl(mirror, noMirror, settings);
+            CoreManager manager = CreateManager(runtime);
+            using HttpClient httpClient = runtime.GitHubHttpClientFactory();
+            var releaseClient = new GitHubReleaseClient(httpClient, runtime.TokenResolver());
 
-            var coreStore = new CoreStore(paths);
-            CoreManifestDto manifest = await coreStore.LoadManifestAsync(token);
-            CoreChannel targetChannel = requestedChannel ?? manifest.ActiveChannel;
-            ChannelManifestDto channelManifest = manifest.GetChannel(targetChannel);
-            string channelName = SheathPaths.GetChannelFolderName(targetChannel);
-
-            using HttpClient httpClient = httpClientFactory();
-            var releaseClient = new GitHubReleaseClient(httpClient, tokenResolver());
-            var inspector = new CoreInspector(processRunner);
-
-            GitHubReleaseDto release = await output.RunStatusAsync(
-                $"Checking latest {channelName} release...",
-                (_, innerCt) => releaseClient.GetLatestReleaseAsync(targetChannel, innerCt),
+            CoreUpgradePlan plan = await runtime.Output.RunStatusAsync(
+                "Checking latest release...",
+                (_, innerCt) => manager.PrepareUpgradeAsync(
+                    releaseClient,
+                    requestedChannel,
+                    mirror,
+                    noMirror,
+                    innerCt),
                 token);
 
-            ResolvedReleaseAsset asset = GitHubReleaseClient.ResolvePlatformAsset(release, effectiveMirror);
-
-            if (!string.IsNullOrWhiteSpace(channelManifest.CurrentVersion))
+            string channelName = SheathPaths.GetChannelFolderName(plan.TargetChannel);
+            if (plan.IsUpToDate)
             {
-                CoreVersion currentVer = CoreVersion.Parse(channelManifest.CurrentVersion);
-                CoreVersion latestVer = CoreVersion.Parse(asset.Version);
-                if (latestVer.CompareTo(currentVer) <= 0)
-                {
-                    output.WriteSuccess(
-                        $"Channel '{channelName}' is already up to date ({channelManifest.CurrentVersion}).");
-                    WarnIfPreferSystemCore(output, preferSystemCore);
-                    return ExitCodes.Success;
-                }
+                runtime.Output.WriteSuccess(
+                    $"Channel '{channelName}' is already up to date ({plan.CurrentVersion}).");
+                WarnIfPreferSystemCore(runtime.Output, plan.PreferSystemCore);
+                return ExitCodes.Success;
             }
 
-            bool alreadyCached = false;
-            if (HasInstalledVersion(channelManifest, asset.Version))
+            CoreDownloadedUpgrade? downloaded = null;
+            if (!plan.AlreadyCached)
             {
-                try
-                {
-                    await coreStore.EnsureVersionIntegrityAsync(
-                        targetChannel,
-                        channelManifest,
-                        asset.Version,
-                        token);
-                    alreadyCached = true;
-                }
-                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException
-                                               or InvalidDataException)
-                {
-                    alreadyCached = false;
-                }
-            }
-
-            if (!alreadyCached)
-            {
-                await DownloadInspectAndRegisterAsync(
-                    paths,
-                    output,
-                    releaseClient,
-                    coreStore,
-                    inspector,
-                    targetChannel,
-                    asset,
+                await runtime.Output.RunProgressAsync(
+                    $"Downloading {plan.Asset.AssetName}...",
+                    async (progress, innerCt) =>
+                    {
+                        downloaded = await manager.DownloadUpgradeAsync(
+                            releaseClient,
+                            plan,
+                            new DirectDownloadProgress(progress),
+                            innerCt);
+                    },
                     token);
             }
 
-            bool shouldDefer;
+            CoreUpgradeApplyMode mode;
             if (defer)
             {
-                shouldDefer = true;
+                mode = CoreUpgradeApplyMode.Defer;
             }
-            else if (apply || !output.CanPrompt)
+            else if (apply || !runtime.Output.CanPrompt)
             {
-                shouldDefer = false;
+                mode = CoreUpgradeApplyMode.Apply;
             }
             else
             {
-                string choice = await output.PromptSelectAsync(
-                    $"sing-box {asset.Version} ({channelName}) is ready. How should it be applied?",
+                string choice = await runtime.Output.PromptSelectAsync(
+                    $"sing-box {plan.Asset.Version} ({channelName}) is ready. How should it be applied?",
                     [ApplyNowChoice, DeferChoice],
                     "Pass '--apply' or '--defer' in non-interactive mode.",
                     ct: token);
-                shouldDefer = choice == DeferChoice;
+                mode = choice == DeferChoice ? CoreUpgradeApplyMode.Defer : CoreUpgradeApplyMode.Apply;
             }
 
-            if (shouldDefer)
+            CoreUpgradeResult result = await manager.ApplyUpgradeAsync(plan, mode, downloaded, token);
+            if (result.ApplyMode == CoreUpgradeApplyMode.Defer)
             {
-                await coreStore.StagePendingAsync(targetChannel, asset.Version, token);
-                output.WriteSuccess(
-                    $"Staged sing-box {asset.Version} as pending for channel '{channelName}'.");
+                runtime.Output.WriteSuccess(
+                    $"Staged sing-box {result.Version} as pending for channel '{channelName}'.");
             }
             else
             {
-                await ActivateAndPruneAsync(
-                    coreStore,
-                    settingsStore,
-                    targetChannel,
-                    asset.Version,
-                    switchActiveChannel: false,
-                    token);
-
-                output.WriteSuccess(
-                    $"Upgraded {channelName} core to {asset.Version}.");
+                runtime.Output.WriteSuccess($"Upgraded {channelName} core to {result.Version}.");
             }
 
-            WarnIfPreferSystemCore(output, preferSystemCore);
+            WarnIfPreferSystemCore(runtime.Output, result.PreferSystemCore);
             return ExitCodes.Success;
         });
 
         return command;
     }
 
-    private static Command BuildListCommand(SheathPaths paths, CliOutput output)
+    private static Command BuildListCommand(SheathRuntime runtime)
     {
         var stableOption = CreateStableOption("List only the stable channel");
         var unstableOption = CreateUnstableOption("List only the unstable channel");
@@ -374,50 +259,36 @@ internal static class CoreCommand
                 parseResult.GetValue(stableOption),
                 parseResult.GetValue(unstableOption));
 
-            CoreManifestDto manifest = await new CoreStore(paths).LoadManifestAsync(token);
-            SheathSettingsDto settings = await new SettingsStore(paths).LoadAsync(token);
+            CoreListResult result = await CreateManager(runtime).ListAsync(requestedChannel, token);
 
-            CoreChannel[] channels = requestedChannel is { } single
-                ? [single]
-                : [CoreChannel.Stable, CoreChannel.Unstable];
-
-            var table = new Table();
-            table.AddColumn("Channel");
-            table.AddColumn("Version");
-            table.AddColumn("Status");
-            table.AddColumn("Installed");
-            table.AddColumn("SHA-256");
-
-            int rowCount = 0;
-            foreach (CoreChannel channel in channels)
+            if (result.Entries.Count > 0)
             {
-                ChannelManifestDto chManifest = manifest.GetChannel(channel);
-                string channelLabel = SheathPaths.GetChannelFolderName(channel);
+                var table = new Table();
+                table.AddColumn("Channel");
+                table.AddColumn("Version");
+                table.AddColumn("Status");
+                table.AddColumn("Installed");
+                table.AddColumn("SHA-256");
 
-                List<InstalledCoreEntry> sorted =
-                [
-                    .. chManifest.Versions.Values.OrderByDescending(static e => CoreVersion.Parse(e.Version))
-                ];
-
-                foreach (InstalledCoreEntry entry in sorted)
+                foreach (CoreListEntry entry in result.Entries)
                 {
                     var markers = new List<string>(4);
-                    if (channel == manifest.ActiveChannel && MatchesVersion(chManifest.CurrentVersion, entry.Version))
+                    if (entry.IsActive)
                     {
                         markers.Add("active");
                     }
 
-                    if (MatchesVersion(chManifest.CurrentVersion, entry.Version))
+                    if (entry.IsCurrent)
                     {
                         markers.Add("current");
                     }
 
-                    if (MatchesVersion(chManifest.PreviousVersion, entry.Version))
+                    if (entry.IsPrevious)
                     {
                         markers.Add("previous");
                     }
 
-                    if (MatchesVersion(chManifest.PendingVersion, entry.Version))
+                    if (entry.IsPending)
                     {
                         markers.Add("pending");
                     }
@@ -429,33 +300,27 @@ internal static class CoreCommand
                         .ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
 
                     table.AddRow(
-                        Markup.Escape(channelLabel),
+                        Markup.Escape(SheathPaths.GetChannelFolderName(entry.Channel)),
                         Markup.Escape(entry.Version),
                         Markup.Escape(status),
                         Markup.Escape(installedAt),
                         Markup.Escape(shaPreview));
-                    rowCount++;
                 }
-            }
 
-            if (rowCount > 0)
-            {
-                output.WriteTable(table);
+                runtime.Output.WriteTable(table);
             }
             else
             {
-                output.WriteInfo("No managed sing-box versions installed.");
+                runtime.Output.WriteInfo("No managed sing-box versions installed.");
             }
 
-            string modeDisplay = SettingsStore.GetPreferSystemCore(settings)
+            string modeDisplay = result.PreferSystemCore
                 ? "system (PATH preferred)"
                 : "managed";
-            output.WriteInfo($"Active channel : {SheathPaths.GetChannelFolderName(manifest.ActiveChannel)}");
-            output.WriteInfo($"Core mode      : {modeDisplay}");
-
-            LocatedCore? external = new CoreLocator(paths).LocateExternal();
-            output.WriteInfo(external is not null
-                ? $"External core  : {external.BinaryPath} ({external.Source})"
+            runtime.Output.WriteInfo($"Active channel : {SheathPaths.GetChannelFolderName(result.ActiveChannel)}");
+            runtime.Output.WriteInfo($"Core mode      : {modeDisplay}");
+            runtime.Output.WriteInfo(result.ExternalCore is not null
+                ? $"External core  : {result.ExternalCore.BinaryPath} ({result.ExternalCore.Source})"
                 : "External core  : not found");
 
             return ExitCodes.Success;
@@ -464,7 +329,7 @@ internal static class CoreCommand
         return command;
     }
 
-    private static Command BuildUseCommand(SheathPaths paths, CliOutput output)
+    private static Command BuildUseCommand(SheathRuntime runtime)
     {
         var versionArg = new Argument<string?>("version")
         {
@@ -514,96 +379,53 @@ internal static class CoreCommand
                     "Specify at most one target for 'sheath core use'.");
             }
 
-            var settingsStore = new SettingsStore(paths);
-            var coreStore = new CoreStore(paths);
+            CoreManager manager = CreateManager(runtime);
 
             if (system)
             {
-                await settingsStore.SetPreferSystemCoreAsync(true, ct: token);
-                output.WriteSuccess("Switched to system core preference (prefer_system_core = true).");
-
-                LocatedCore? external = new CoreLocator(paths).LocateExternal();
-                if (external is not null)
+                CoreUseSystemResult systemResult = await manager.UseSystemCoreAsync(token);
+                runtime.Output.WriteSuccess("Switched to system core preference (prefer_system_core = true).");
+                if (systemResult.ExternalCore is not null)
                 {
-                    output.WriteInfo($"External core: {external.BinaryPath} ({external.Source})");
+                    runtime.Output.WriteInfo(
+                        $"External core: {systemResult.ExternalCore.BinaryPath} ({systemResult.ExternalCore.Source})");
                 }
                 else
                 {
-                    output.WriteWarning("No external sing-box binary was found in PATH or system directories.");
+                    runtime.Output.WriteWarning("No external sing-box binary was found in PATH or system directories.");
                 }
 
                 return ExitCodes.Success;
             }
 
-            CoreManifestDto manifest = await coreStore.LoadManifestAsync(token);
-
             if (rawVersion is not null)
             {
-                string normalizedVersion = NormalizeVersion(rawVersion);
-                CoreChannel targetChannel = CoreStore.FindChannelForVersion(manifest, normalizedVersion)
-                                            ?? throw new KeyNotFoundException(
-                                                $"Version '{normalizedVersion}' is not installed in any channel.");
-
-                await coreStore.ActivateAsync(
-                    targetChannel,
-                    normalizedVersion,
-                    switchActiveChannel: true,
-                    token);
-
-                string channelName = SheathPaths.GetChannelFolderName(targetChannel);
-                await FinalizeActivationAsync(
-                    output,
-                    settingsStore,
-                    $"Switched active core to {normalizedVersion} (channel: {channelName}).",
-                    token);
-
+                CoreUseResult result = await manager.UseVersionAsync(rawVersion, token);
+                string channelName = SheathPaths.GetChannelFolderName(result.Channel);
+                runtime.Output.WriteSuccess(
+                    $"Switched active core to {result.Version} (channel: {channelName}).");
                 return ExitCodes.Success;
             }
 
             if (stable || unstable)
             {
                 CoreChannel targetChannel = stable ? CoreChannel.Stable : CoreChannel.Unstable;
-                string channelName = SheathPaths.GetChannelFolderName(targetChannel);
-                string? currentVersion = manifest.GetChannel(targetChannel).CurrentVersion;
-
-                if (string.IsNullOrWhiteSpace(currentVersion))
-                {
-                    throw new InvalidOperationException(
-                        $"Channel '{channelName}' has no installed version to activate.");
-                }
-
-                await coreStore.ActivateAsync(
-                    targetChannel,
-                    currentVersion,
-                    switchActiveChannel: true,
-                    token);
-
-                await FinalizeActivationAsync(
-                    output,
-                    settingsStore,
-                    $"Switched active channel to '{channelName}' ({currentVersion}).",
-                    token);
-
+                CoreUseResult result = await manager.UseChannelAsync(targetChannel, token);
+                string channelName = SheathPaths.GetChannelFolderName(result.Channel);
+                runtime.Output.WriteSuccess(
+                    $"Switched active channel to '{channelName}' ({result.Version}).");
                 return ExitCodes.Success;
             }
 
             if (previous)
             {
-                string restoredVersion = await coreStore.DowngradeAsync(
-                    manifest.ActiveChannel,
-                    token);
-
-                string activeName = SheathPaths.GetChannelFolderName(manifest.ActiveChannel);
-                await FinalizeActivationAsync(
-                    output,
-                    settingsStore,
-                    $"Switched '{activeName}' core back to {restoredVersion}.",
-                    token);
-
+                CoreUseResult result = await manager.UsePreviousAsync(token);
+                string channelName = SheathPaths.GetChannelFolderName(result.Channel);
+                runtime.Output.WriteSuccess($"Switched '{channelName}' core back to {result.Version}.");
                 return ExitCodes.Success;
             }
 
-            List<UseTargetChoice> choices = BuildUseChoices(manifest);
+            IReadOnlyList<CoreVersionChoice> choices = await manager.GetUseCandidatesAsync(token);
             if (choices.Count == 0)
             {
                 throw new CliCommandException(
@@ -612,36 +434,24 @@ internal static class CoreCommand
                     "Run 'sheath core install' first or pass '--system'.");
             }
 
-            UseTargetChoice selected = await output.PromptSelectAsync(
+            CoreVersionChoice selected = await runtime.Output.PromptSelectAsync(
                 "Select a sing-box version to activate:",
                 choices,
                 "Specify '<version>', '--stable', '--unstable', '--previous', or '--system'.",
                 static item => $"{item.Version} ({SheathPaths.GetChannelFolderName(item.Channel)})",
                 token);
 
-            await coreStore.ActivateAsync(
-                selected.Channel,
-                selected.Version,
-                switchActiveChannel: true,
-                token);
-
-            string selectedChannelName = SheathPaths.GetChannelFolderName(selected.Channel);
-            await FinalizeActivationAsync(
-                output,
-                settingsStore,
-                $"Switched active core to {selected.Version} (channel: {selectedChannelName}).",
-                token);
-
+            CoreUseResult selectedResult = await manager.UseChoiceAsync(selected, token);
+            string selectedChannelName = SheathPaths.GetChannelFolderName(selectedResult.Channel);
+            runtime.Output.WriteSuccess(
+                $"Switched active core to {selectedResult.Version} (channel: {selectedChannelName}).");
             return ExitCodes.Success;
         });
 
         return command;
     }
 
-    private static Command BuildVerifyCommand(
-        SheathPaths paths,
-        CliOutput output,
-        IProcessRunner processRunner)
+    private static Command BuildVerifyCommand(SheathRuntime runtime)
     {
         var versionArg = new Argument<string?>("version")
         {
@@ -665,63 +475,21 @@ internal static class CoreCommand
                 parseResult.GetValue(unstableOption));
             string? rawVersion = CliParsing.GetOptionalNonEmptyArgument(parseResult, versionArg);
 
-            var coreStore = new CoreStore(paths);
-            CoreManifestDto manifest = await coreStore.LoadManifestAsync(token);
-            SheathSettingsDto settings = await new SettingsStore(paths).LoadAsync(token);
-            var inspector = new CoreInspector(processRunner);
+            CoreManager manager = CreateManager(runtime);
+            CoreVerifyResult result = await runtime.Output.RunStatusAsync(
+                "Verifying sing-box core...",
+                (_, innerCt) => manager.VerifyAsync(rawVersion, requestedChannel, innerCt),
+                token);
 
-            string binaryPath;
-            string sourceLabel;
+            string sourceLabel = result.Source == CoreSource.Managed && result.Channel is { } managedChannel
+                ? $"managed ({SheathPaths.GetChannelFolderName(managedChannel)})"
+                : result.Source.ToString();
 
-            if (rawVersion is not null)
-            {
-                string normalizedVersion = NormalizeVersion(rawVersion);
-                CoreChannel channel = requestedChannel
-                                      ?? CoreStore.FindChannelForVersion(manifest, normalizedVersion)
-                                      ?? throw new KeyNotFoundException(
-                                          $"Version '{normalizedVersion}' is not installed in any channel.");
-
-                binaryPath = await coreStore.EnsureVersionIntegrityAsync(
-                    channel,
-                    manifest.GetChannel(channel),
-                    normalizedVersion,
-                    token);
-                sourceLabel = $"managed ({SheathPaths.GetChannelFolderName(channel)})";
-            }
-            else if (requestedChannel is { } explicitChannel)
-            {
-                ChannelManifestDto chManifest = manifest.GetChannel(explicitChannel);
-                string channelName = SheathPaths.GetChannelFolderName(explicitChannel);
-                if (string.IsNullOrWhiteSpace(chManifest.CurrentVersion))
-                {
-                    throw new InvalidOperationException(
-                        $"Channel '{channelName}' has no active version to verify.");
-                }
-
-                binaryPath = await coreStore.EnsureVersionIntegrityAsync(
-                    explicitChannel,
-                    chManifest,
-                    chManifest.CurrentVersion,
-                    token);
-                sourceLabel = $"managed ({channelName})";
-            }
-            else
-            {
-                ResolvedCoreBinary resolved = await new CoreBinaryResolver(paths)
-                    .ResolveAsync(settings, coreStore, manifest, verifyIntegrity: true, token);
-
-                sourceLabel = resolved.Source == CoreSource.Managed && resolved.Channel is { } managedChannel
-                    ? $"managed ({SheathPaths.GetChannelFolderName(managedChannel)})"
-                    : resolved.Source.ToString();
-
-                binaryPath = resolved.BinaryPath;
-            }
-
-            CoreMetadata metadata = await inspector.InspectAsync(binaryPath, token);
+            CoreMetadata metadata = result.Metadata;
             string tagsDisplay = metadata.Tags.Count > 0 ? string.Join(", ", metadata.Tags) : "(none)";
-            string supportDisplay = metadata.Version.IsSupported ? "yes (>= 1.14)" : "NO (< 1.14, unsupported)";
+            string supportDisplay = result.IsSupported ? "yes (>= 1.14)" : "NO (< 1.14, unsupported)";
 
-            output.WriteKeyValuePanel(
+            runtime.Output.WriteKeyValuePanel(
                 "sing-box Verification",
                 [
                     ("Source", sourceLabel),
@@ -732,21 +500,21 @@ internal static class CoreCommand
                     ("SHA-256", metadata.Sha256),
                 ]);
 
-            if (!metadata.Version.IsSupported)
+            if (!result.IsSupported)
             {
-                output.WriteError(
+                runtime.Output.WriteError(
                     $"sing-box version '{metadata.Version.Raw}' is below minimum supported version 1.14.0.");
                 return ExitCodes.GeneralError;
             }
 
-            output.WriteSuccess($"Verified sing-box {metadata.Version.Raw}.");
+            runtime.Output.WriteSuccess($"Verified sing-box {metadata.Version.Raw}.");
             return ExitCodes.Success;
         });
 
         return command;
     }
 
-    private static Command BuildDowngradeCommand(SheathPaths paths, CliOutput output)
+    private static Command BuildDowngradeCommand(SheathRuntime runtime)
     {
         var stableOption = CreateStableOption("Downgrade the stable channel");
         var unstableOption = CreateUnstableOption("Downgrade the unstable channel");
@@ -763,31 +531,16 @@ internal static class CoreCommand
                 parseResult.GetValue(stableOption),
                 parseResult.GetValue(unstableOption));
 
-            var coreStore = new CoreStore(paths);
-            CoreManifestDto manifest = await coreStore.LoadManifestAsync(token);
-            CoreChannel targetChannel = requestedChannel ?? manifest.ActiveChannel;
-            string channelName = SheathPaths.GetChannelFolderName(targetChannel);
-
-            string restoredVersion = await coreStore.DowngradeAsync(
-                targetChannel,
-                token);
-
-            await FinalizeActivationAsync(
-                output,
-                settingsStore: null,
-                $"Downgraded {channelName} core to {restoredVersion}.",
-                token);
-
+            CoreDowngradeResult result = await CreateManager(runtime).DowngradeAsync(requestedChannel, token);
+            string channelName = SheathPaths.GetChannelFolderName(result.Channel);
+            runtime.Output.WriteSuccess($"Downgraded {channelName} core to {result.RestoredVersion}.");
             return ExitCodes.Success;
         });
 
         return command;
     }
 
-    private static Command BuildCleanupCommand(
-        SheathPaths paths,
-        CliOutput output,
-        Option<bool> yesOption)
+    private static Command BuildCleanupCommand(SheathRuntime runtime, Option<bool> yesOption)
     {
         var stableOption = CreateStableOption("Clean up the stable channel");
         var unstableOption = CreateUnstableOption("Clean up the unstable channel");
@@ -812,32 +565,26 @@ internal static class CoreCommand
             bool dryRun = parseResult.GetValue(dryRunOption);
             bool assumeYes = parseResult.GetValue(yesOption);
 
-            var coreStore = new CoreStore(paths);
-            CoreManifestDto manifest = await coreStore.LoadManifestAsync(token);
-            CoreChannel targetChannel = requestedChannel ?? manifest.ActiveChannel;
-            string channelName = SheathPaths.GetChannelFolderName(targetChannel);
+            CoreManager manager = CreateManager(runtime);
+            CoreCleanupPlan plan = await manager.PreviewCleanupAsync(requestedChannel, token);
+            string channelName = SheathPaths.GetChannelFolderName(plan.Channel);
 
-            IReadOnlyList<string> candidates = await coreStore.CleanupChannelAsync(
-                targetChannel,
-                dryRun: true,
-                token);
-
-            if (candidates.Count == 0)
+            if (plan.Candidates.Count == 0)
             {
-                output.WriteInfo($"No old versions to clean up in channel '{channelName}'.");
+                runtime.Output.WriteInfo($"No old versions to clean up in channel '{channelName}'.");
                 return ExitCodes.Success;
             }
 
             if (dryRun)
             {
-                WriteCleanupPreviewTable(output, channelName, candidates);
-                output.WriteInfo(
-                    $"Dry run: {candidates.Count} version(s) in '{channelName}' would be removed.");
+                WriteCleanupPreviewTable(runtime.Output, channelName, plan.Candidates);
+                runtime.Output.WriteInfo(
+                    $"Dry run: {plan.Candidates.Count} version(s) in '{channelName}' would be removed.");
                 return ExitCodes.Success;
             }
 
-            bool confirmed = await output.PromptConfirmAsync(
-                $"Remove {candidates.Count} old version(s) from '{channelName}' ({string.Join(", ", candidates)})?",
+            bool confirmed = await runtime.Output.PromptConfirmAsync(
+                $"Remove {plan.Candidates.Count} old version(s) from '{channelName}' ({string.Join(", ", plan.Candidates)})?",
                 assumeYes,
                 "Pass '--yes' ('-y') to confirm cleanup in non-interactive mode.",
                 defaultValue: false,
@@ -845,23 +592,19 @@ internal static class CoreCommand
 
             if (!confirmed)
             {
-                output.WriteInfo("Cleanup cancelled.");
+                runtime.Output.WriteInfo("Cleanup cancelled.");
                 return ExitCodes.Success;
             }
 
-            IReadOnlyList<string> removed = await coreStore.CleanupChannelAsync(
-                targetChannel,
-                dryRun: false,
-                token);
-
-            if (removed.Count < candidates.Count)
+            CoreCleanupResult result = await manager.ExecuteCleanupAsync(plan, token);
+            if (result.RemovedVersions.Count < result.PlannedCount)
             {
-                output.WriteWarning(
-                    $"Removed {removed.Count} of {candidates.Count} version(s) from '{channelName}'; some directories may be in use.");
+                runtime.Output.WriteWarning(
+                    $"Removed {result.RemovedVersions.Count} of {result.PlannedCount} version(s) from '{channelName}'; some directories may be in use.");
             }
             else
             {
-                output.WriteSuccess($"Cleaned up {removed.Count} old version(s) from '{channelName}'.");
+                runtime.Output.WriteSuccess($"Cleaned up {result.RemovedVersions.Count} old version(s) from '{channelName}'.");
             }
 
             return ExitCodes.Success;
@@ -870,190 +613,36 @@ internal static class CoreCommand
         return command;
     }
 
-    private static async Task DownloadInspectAndRegisterAsync(
-        SheathPaths paths,
-        CliOutput output,
-        GitHubReleaseClient releaseClient,
-        CoreStore coreStore,
-        CoreInspector inspector,
-        CoreChannel targetChannel,
-        ResolvedReleaseAsset asset,
-        CancellationToken ct)
+    private static CoreManager CreateManager(SheathRuntime runtime) =>
+        new(
+            runtime.Paths,
+            runtime.CoreStore,
+            runtime.SettingsStore,
+            new CoreInspector(runtime.ProcessRunner),
+            runtime.CoreLocator);
+
+    private static void ReportInstallActivation(CliOutput output, CoreInstallResult result)
     {
-        string tempArchivePath = Path.Combine(
-            Path.GetTempPath(),
-            $"sheath-{Guid.NewGuid():N}-{asset.AssetName}");
-        string versionDir = paths.GetChannelVersionDir(targetChannel, asset.Version);
-        string stagingDir = $"{versionDir}.{Guid.NewGuid():N}.tmp";
-        string stagingBinaryPath = Path.Combine(stagingDir, SheathPaths.CoreExecutableName);
-
-        try
-        {
-            try
-            {
-                await output.RunProgressAsync(
-                    $"Downloading {asset.AssetName}...",
-                    (progress, innerCt) => releaseClient.DownloadAndVerifyAsync(
-                        asset.DownloadUrl,
-                        tempArchivePath,
-                        asset.ExpectedSha256,
-                        new DirectDownloadProgress(progress),
-                        innerCt),
-                    ct);
-
-                await ArchiveExtractor.ExtractAllAsync(tempArchivePath, stagingDir, ct);
-            }
-            finally
-            {
-                StoreHelper.TryDeleteFile(tempArchivePath);
-            }
-
-            CoreMetadata metadata = await inspector.InspectAsync(stagingBinaryPath, ct);
-            if (!metadata.Version.IsSupported)
-            {
-                throw new InvalidOperationException(
-                    $"sing-box version '{metadata.Version.Raw}' is below minimum supported version 1.14.0.");
-            }
-
-            Dictionary<string, string>? companionSha256 =
-                await CoreStore.ComputeCompanionLibraryHashesAsync(stagingDir, ct);
-
-            SwapStagingDirectory(stagingDir, versionDir);
-
-            await coreStore.RegisterInstalledAsync(
-                targetChannel,
-                asset.Version,
-                metadata.Sha256,
-                companionSha256,
-                ct);
-        }
-        finally
-        {
-            StoreHelper.TryDeleteDirectory(stagingDir);
-        }
-    }
-
-    private static void SwapStagingDirectory(string stagingDir, string versionDir)
-    {
-        if (Directory.Exists(versionDir))
-        {
-            string backupDir = $"{versionDir}.{Guid.NewGuid():N}.bak";
-            Directory.Move(versionDir, backupDir);
-            try
-            {
-                Directory.Move(stagingDir, versionDir);
-            }
-            catch
-            {
-                try
-                {
-                    Directory.Move(backupDir, versionDir);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                }
-
-                throw;
-            }
-
-            StoreHelper.TryDeleteDirectory(backupDir);
-        }
-        else
-        {
-            Directory.Move(stagingDir, versionDir);
-        }
-    }
-
-    private static async Task<int> ActivateCachedVersionAsync(
-        CliOutput output,
-        CoreStore coreStore,
-        SettingsStore settingsStore,
-        CoreManifestDto manifest,
-        CoreChannel channel,
-        string version,
-        bool switchActiveChannel,
-        CoreChannel activeChannelAfter,
-        bool preferSystemCore,
-        CancellationToken ct)
-    {
-        await coreStore.EnsureVersionIntegrityAsync(
-            channel,
-            manifest.GetChannel(channel),
-            version,
-            ct);
-
-        await ActivateAndPruneAsync(
-            coreStore,
-            settingsStore,
-            channel,
-            version,
-            switchActiveChannel,
-            ct);
-
-        ReportInstallActivation(output, channel, activeChannelAfter, version, alreadyCached: true, preferSystemCore);
-        return ExitCodes.Success;
-    }
-
-    private static async Task FinalizeActivationAsync(
-        CliOutput output,
-        SettingsStore? settingsStore,
-        string successMessage,
-        CancellationToken ct)
-    {
-        if (settingsStore is not null)
-        {
-            await settingsStore.SetPreferSystemCoreAsync(false, ct: ct);
-        }
-
-        output.WriteSuccess(successMessage);
-    }
-
-    private static async Task ActivateAndPruneAsync(
-        CoreStore coreStore,
-        SettingsStore settingsStore,
-        CoreChannel channel,
-        string version,
-        bool switchActiveChannel,
-        CancellationToken ct)
-    {
-        await coreStore.ActivateAsync(
-            channel,
-            version,
-            switchActiveChannel,
-            ct);
-
-        SheathSettingsDto settings = await settingsStore.EnsureCoreInitializedAsync(ct: ct);
-        await coreStore.PruneChannelAsync(channel, SettingsStore.GetMaxKeepVersions(settings), ct);
-    }
-
-    private static void ReportInstallActivation(
-        CliOutput output,
-        CoreChannel channel,
-        CoreChannel activeChannelAfter,
-        string version,
-        bool alreadyCached,
-        bool preferSystemCore)
-    {
-        string channelName = SheathPaths.GetChannelFolderName(channel);
-        bool isTargetChannelActive = channel == activeChannelAfter;
+        string channelName = SheathPaths.GetChannelFolderName(result.Channel);
+        bool isTargetChannelActive = result.Channel == result.ActiveChannelAfter;
 
         if (isTargetChannelActive)
         {
-            output.WriteSuccess(alreadyCached
-                ? $"sing-box {version} is already installed and verified; activated in channel '{channelName}'."
-                : $"Installed and activated sing-box {version} in channel '{channelName}'.");
+            output.WriteSuccess(result.AlreadyCached
+                ? $"sing-box {result.Version} is already installed and verified; activated in channel '{channelName}'."
+                : $"Installed and activated sing-box {result.Version} in channel '{channelName}'.");
             output.WriteInfo("Next: run 'sheath core list' or 'sheath core verify' to inspect it.");
         }
         else
         {
-            string activeName = SheathPaths.GetChannelFolderName(activeChannelAfter);
-            output.WriteSuccess(alreadyCached
-                ? $"sing-box {version} is already installed and verified in channel '{channelName}' (active channel remains '{activeName}')."
-                : $"Installed sing-box {version} in channel '{channelName}' (active channel remains '{activeName}').");
+            string activeName = SheathPaths.GetChannelFolderName(result.ActiveChannelAfter);
+            output.WriteSuccess(result.AlreadyCached
+                ? $"sing-box {result.Version} is already installed and verified in channel '{channelName}' (active channel remains '{activeName}')."
+                : $"Installed sing-box {result.Version} in channel '{channelName}' (active channel remains '{activeName}').");
             output.WriteInfo($"Next: run 'sheath core use --{channelName}' to switch to it.");
         }
 
-        WarnIfPreferSystemCore(output, preferSystemCore);
+        WarnIfPreferSystemCore(output, result.PreferSystemCore);
     }
 
     private static void WarnIfPreferSystemCore(CliOutput output, bool preferSystemCore)
@@ -1083,21 +672,6 @@ internal static class CoreCommand
         output.WriteTable(table);
     }
 
-    private static List<UseTargetChoice> BuildUseChoices(CoreManifestDto manifest)
-    {
-        var choices = new List<UseTargetChoice>();
-        foreach (CoreChannel channel in new[] { CoreChannel.Stable, CoreChannel.Unstable })
-        {
-            foreach (InstalledCoreEntry entry in manifest.GetChannel(channel).Versions.Values
-                         .OrderByDescending(static e => CoreVersion.Parse(e.Version)))
-            {
-                choices.Add(new UseTargetChoice(channel, entry.Version));
-            }
-        }
-
-        return choices;
-    }
-
     private static CoreChannel? ResolveChannelOption(bool stable, bool unstable)
     {
         if (stable && unstable)
@@ -1113,58 +687,6 @@ internal static class CoreCommand
             : null;
     }
 
-    private static string NormalizeVersion(string rawVersion) =>
-        rawVersion.Trim().TrimStart('v', 'V');
-
-    private static void EnsureReleaseMatchesChannel(GitHubReleaseDto release, CoreChannel channel)
-    {
-        if (channel == CoreChannel.Stable && release.Prerelease)
-        {
-            throw new InvalidOperationException(
-                $"Release '{release.TagName}' is a prerelease and cannot be installed to the stable channel. Use '--unstable' instead.");
-        }
-
-        if (channel == CoreChannel.Unstable && !release.Prerelease)
-        {
-            throw new InvalidOperationException(
-                $"Release '{release.TagName}' is a stable release and cannot be installed to the unstable channel. Use '--stable' instead.");
-        }
-    }
-
-    private static bool TryFindCachedChannel(
-        CoreManifestDto manifest,
-        string version,
-        CoreChannel? requestedChannel,
-        out CoreChannel channel)
-    {
-        if (requestedChannel is { } explicitChannel)
-        {
-            if (HasInstalledVersion(manifest.GetChannel(explicitChannel), version))
-            {
-                channel = explicitChannel;
-                return true;
-            }
-
-            channel = default;
-            return false;
-        }
-
-        if (CoreStore.FindChannelForVersion(manifest, version) is { } found)
-        {
-            channel = found;
-            return true;
-        }
-
-        channel = default;
-        return false;
-    }
-
-    private static bool HasInstalledVersion(ChannelManifestDto channelManifest, string version) =>
-        channelManifest.Versions.ContainsKey(version);
-
-    private static bool MatchesVersion(string? left, string right) =>
-        !string.IsNullOrWhiteSpace(left) && left.Equals(right, StringComparison.OrdinalIgnoreCase);
-
     private static Option<bool> CreateStableOption(string description) =>
         new("--stable") { Description = description };
 
@@ -1176,8 +698,6 @@ internal static class CoreCommand
 
     private static Option<bool> CreateNoMirrorOption() =>
         new("--no-mirror") { Description = "Bypass configured mirror and download directly from github.com" };
-
-    private sealed record UseTargetChoice(CoreChannel Channel, string Version);
 
     private sealed class DirectDownloadProgress(IProgress<(long Completed, long? Total)> inner)
         : IProgress<DownloadProgress>

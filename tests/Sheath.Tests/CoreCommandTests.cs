@@ -862,13 +862,13 @@ public sealed class CoreCommandTests : IDisposable
         var output = new CliOutput(stdout, stderr, isInputRedirected: true);
         var yesOption = new Option<bool>("--yes", "-y") { Recursive = true };
         var root = new RootCommand { yesOption };
-        root.Add(CoreCommand.Build(
-            _paths,
-            output,
-            yesOption,
-            httpClientFactory,
-            tokenResolver: () => null,
-            processRunner: processRunner));
+        var runtime = new SheathRuntime(
+            paths: _paths,
+            output: output,
+            processRunner: processRunner,
+            gitHubHttpClientFactory: httpClientFactory,
+            tokenResolver: () => null);
+        root.Add(CoreCommand.Build(runtime, yesOption));
 
         int exitCode = await Program.InvokeAsync(
             root,

@@ -40,12 +40,7 @@ internal sealed class CoreStore(SheathPaths paths, string coreId = SheathPaths.D
     {
         var manifest = await LoadManifestAsync(ct);
         var channelManifest = manifest.GetChannel(channel);
-        channelManifest.Versions[version] = new InstalledCoreEntry(
-            version,
-            sha256,
-            DateTimeOffset.UtcNow,
-            companionSha256 is { Count: > 0 } ? companionSha256 : null
-        );
+        RegisterInMemory(channelManifest, version, sha256, companionSha256);
         await SaveManifestAsync(manifest, ct);
     }
 
@@ -84,35 +79,73 @@ internal sealed class CoreStore(SheathPaths paths, string coreId = SheathPaths.D
     {
         var manifest = await LoadManifestAsync(ct);
         var channelManifest = manifest.GetChannel(channel);
+        await ActivateInMemoryAsync(manifest, channel, channelManifest, version, switchActiveChannel, ct);
+        await SaveManifestAsync(manifest, ct);
+    }
+
+    /// <summary>
+    /// Atomically registers a newly installed version, activates it on <paramref name="channel"/>,
+    /// and prunes excess old versions in a single manifest load and save cycle.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> CommitInstallAsync(
+        CoreChannel channel,
+        string version,
+        string sha256,
+        Dictionary<string, string>? companionSha256 = null,
+        bool switchActiveChannel = false,
+        int maxKeep = CoreSettingsDto.DefaultMaxKeepVersions,
+        CancellationToken ct = default
+    )
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(maxKeep);
+
+        var manifest = await LoadManifestAsync(ct);
+        var channelManifest = manifest.GetChannel(channel);
+        RegisterInMemory(channelManifest, version, sha256, companionSha256);
+        await ActivateInMemoryAsync(manifest, channel, channelManifest, version, switchActiveChannel, ct);
+        List<string> removed = PruneInMemory(channel, channelManifest, maxKeep);
+        await SaveManifestAsync(manifest, ct);
+        return removed;
+    }
+
+    /// <summary>
+    /// Activates an already-registered version on <paramref name="channel"/> and prunes excess old versions
+    /// in a single manifest load and save cycle.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> ActivateAndPruneAsync(
+        CoreChannel channel,
+        string version,
+        bool switchActiveChannel = false,
+        int maxKeep = CoreSettingsDto.DefaultMaxKeepVersions,
+        CancellationToken ct = default
+    )
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(maxKeep);
+
+        var manifest = await LoadManifestAsync(ct);
+        var channelManifest = manifest.GetChannel(channel);
+        await ActivateInMemoryAsync(manifest, channel, channelManifest, version, switchActiveChannel, ct);
+        List<string> removed = PruneInMemory(channel, channelManifest, maxKeep);
+        await SaveManifestAsync(manifest, ct);
+        return removed;
+    }
+
+    /// <summary>
+    /// Registers a newly installed version and stages it as pending in a single manifest load and save cycle.
+    /// </summary>
+    public async Task RegisterAndStagePendingAsync(
+        CoreChannel channel,
+        string version,
+        string sha256,
+        Dictionary<string, string>? companionSha256 = null,
+        CancellationToken ct = default
+    )
+    {
+        var manifest = await LoadManifestAsync(ct);
+        var channelManifest = manifest.GetChannel(channel);
+        RegisterInMemory(channelManifest, version, sha256, companionSha256);
         _ = await EnsureVersionIntegrityAsync(channel, channelManifest, version, ct);
-
-        var linkPath = paths.GetChannelCurrentDir(channel, coreId);
-        var targetDir = paths.GetChannelVersionDir(channel, version, coreId);
-        DirectoryLink.ReplaceLink(linkPath, targetDir);
-
-        bool isFirstInstall =
-            string.IsNullOrWhiteSpace(manifest.Stable.CurrentVersion)
-            && string.IsNullOrWhiteSpace(manifest.Unstable.CurrentVersion);
-
-        if (
-            !string.IsNullOrWhiteSpace(channelManifest.CurrentVersion)
-            && !channelManifest.CurrentVersion.Equals(version, StringComparison.OrdinalIgnoreCase)
-        )
-        {
-            channelManifest.PreviousVersion = channelManifest.CurrentVersion;
-        }
-
-        channelManifest.CurrentVersion = version;
-        if (string.Equals(channelManifest.PendingVersion, version, StringComparison.OrdinalIgnoreCase))
-        {
-            channelManifest.PendingVersion = null;
-        }
-
-        if (switchActiveChannel || isFirstInstall)
-        {
-            manifest.ActiveChannel = channel;
-        }
-
+        channelManifest.PendingVersion = version;
         await SaveManifestAsync(manifest, ct);
     }
 
@@ -190,7 +223,7 @@ internal sealed class CoreStore(SheathPaths paths, string coreId = SheathPaths.D
 
     public async Task<IReadOnlyList<string>> PruneChannelAsync(
         CoreChannel channel,
-        int maxKeep = 5,
+        int maxKeep = CoreSettingsDto.DefaultMaxKeepVersions,
         CancellationToken ct = default
     )
     {
@@ -199,26 +232,7 @@ internal sealed class CoreStore(SheathPaths paths, string coreId = SheathPaths.D
         var manifest = await LoadManifestAsync(ct);
         var channelManifest = manifest.GetChannel(channel);
 
-        var protectedVersions = BuildProtectedSet(
-            channelManifest.CurrentVersion,
-            channelManifest.PreviousVersion,
-            channelManifest.PendingVersion
-        );
-
-        var protectedCount = channelManifest.Versions.Count(kv =>
-            IsProtected(kv, protectedVersions)
-        );
-        var keepUnprotected = Math.Max(0, maxKeep - protectedCount);
-
-        List<KeyValuePair<string, InstalledCoreEntry>> excess =
-        [
-            .. channelManifest
-                .Versions.Where(kv => !IsProtected(kv, protectedVersions))
-                .OrderByDescending(kv => kv.Value.InstalledAtUtc)
-                .Skip(keepUnprotected),
-        ];
-
-        List<string> removed = RemoveEntries(channel, channelManifest, excess);
+        List<string> removed = PruneInMemory(channel, channelManifest, maxKeep);
         if (removed.Count > 0)
         {
             await SaveManifestAsync(manifest, ct);
@@ -324,6 +338,86 @@ internal sealed class CoreStore(SheathPaths paths, string coreId = SheathPaths.D
         }
 
         return binaryPath;
+    }
+
+    private static void RegisterInMemory(
+        ChannelManifestDto channelManifest,
+        string version,
+        string sha256,
+        Dictionary<string, string>? companionSha256
+    ) =>
+        channelManifest.Versions[version] = new InstalledCoreEntry(
+            version,
+            sha256,
+            DateTimeOffset.UtcNow,
+            companionSha256 is { Count: > 0 } ? companionSha256 : null
+        );
+
+    private async Task ActivateInMemoryAsync(
+        CoreManifestDto manifest,
+        CoreChannel channel,
+        ChannelManifestDto channelManifest,
+        string version,
+        bool switchActiveChannel,
+        CancellationToken ct
+    )
+    {
+        _ = await EnsureVersionIntegrityAsync(channel, channelManifest, version, ct);
+
+        var linkPath = paths.GetChannelCurrentDir(channel, coreId);
+        var targetDir = paths.GetChannelVersionDir(channel, version, coreId);
+        DirectoryLink.ReplaceLink(linkPath, targetDir);
+
+        bool isFirstInstall =
+            string.IsNullOrWhiteSpace(manifest.Stable.CurrentVersion)
+            && string.IsNullOrWhiteSpace(manifest.Unstable.CurrentVersion);
+
+        if (
+            !string.IsNullOrWhiteSpace(channelManifest.CurrentVersion)
+            && !channelManifest.CurrentVersion.Equals(version, StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            channelManifest.PreviousVersion = channelManifest.CurrentVersion;
+        }
+
+        channelManifest.CurrentVersion = version;
+        if (string.Equals(channelManifest.PendingVersion, version, StringComparison.OrdinalIgnoreCase))
+        {
+            channelManifest.PendingVersion = null;
+        }
+
+        if (switchActiveChannel || isFirstInstall)
+        {
+            manifest.ActiveChannel = channel;
+        }
+    }
+
+    private List<string> PruneInMemory(
+        CoreChannel channel,
+        ChannelManifestDto channelManifest,
+        int maxKeep
+    )
+    {
+        var protectedVersions = BuildProtectedSet(
+            channelManifest.CurrentVersion,
+            channelManifest.PreviousVersion,
+            channelManifest.PendingVersion
+        );
+
+        var protectedCount = channelManifest.Versions.Count(kv =>
+            IsProtected(kv, protectedVersions)
+        );
+        var keepUnprotected = Math.Max(0, maxKeep - protectedCount);
+
+        List<KeyValuePair<string, InstalledCoreEntry>> excess =
+        [
+            .. channelManifest
+                .Versions.Where(kv => !IsProtected(kv, protectedVersions))
+                .OrderByDescending(kv => kv.Value.InstalledAtUtc)
+                .Skip(keepUnprotected),
+        ];
+
+        return RemoveEntries(channel, channelManifest, excess);
     }
 
     private Task SaveManifestAsync(CoreManifestDto manifest, CancellationToken ct) =>
