@@ -90,6 +90,12 @@ internal sealed record CoreCleanupResult(
     IReadOnlyList<string> RemovedVersions
 );
 
+internal sealed record CoreExecutionPreparationResult(
+    ResolvedCoreBinary CoreBinary,
+    string? AppliedPendingVersion,
+    string? PendingWarning
+);
+
 internal sealed class CoreManager(
     SheathPaths paths,
     CoreStore coreStore,
@@ -128,9 +134,6 @@ internal sealed class CoreManager(
 
         SheathSettingsDto settings = await settingsStore.LoadAsync(ct);
         bool preferSystemCore = SettingsStore.GetPreferSystemCore(settings, coreId);
-        bool isFreshEnvironment =
-            manifest.Stable.Versions.Count == 0
-            && manifest.Unstable.Versions.Count == 0;
 
         await coreStore.EnsureVersionIntegrityAsync(
             cachedChannel,
@@ -142,13 +145,13 @@ internal sealed class CoreManager(
         await ActivateAndPruneCachedAsync(
             cachedChannel,
             normalizedVersion,
-            switchActiveChannel: isFreshEnvironment,
+            switchActiveChannel: false,
             ct
         );
 
         return new CoreInstallResult(
             cachedChannel,
-            isFreshEnvironment ? cachedChannel : manifest.ActiveChannel,
+            manifest.ActiveChannel,
             normalizedVersion,
             AlreadyCached: true,
             preferSystemCore
@@ -528,6 +531,41 @@ internal sealed class CoreManager(
         CoreVersionChoice choice,
         CancellationToken ct = default
     ) => ActivateAndClearSystemPreferenceAsync(choice.Channel, choice.Version, ct);
+
+    public async Task<CoreExecutionPreparationResult> PrepareForExecutionAsync(
+        CancellationToken ct = default
+    )
+    {
+        await using FileLock _ = await FileLock.AcquireAsync(paths.GetRunLockFilePath(coreId), ct: ct);
+
+        SheathSettingsDto settings = await settingsStore.LoadAsync(ct);
+        bool preferSystemCore = SettingsStore.GetPreferSystemCore(settings, coreId);
+        CoreManifestDto manifest = await coreStore.LoadManifestAsync(ct);
+
+        string? appliedPendingVersion = null;
+        string? pendingWarning = null;
+        if (!preferSystemCore)
+        {
+            (appliedPendingVersion, pendingWarning) = await coreStore.ApplyPendingIfAnyAsync(
+                manifest.ActiveChannel,
+                ct
+            );
+            if (appliedPendingVersion is not null || pendingWarning is not null)
+            {
+                manifest = await coreStore.LoadManifestAsync(ct);
+            }
+        }
+
+        ResolvedCoreBinary resolved = await _coreResolver.ResolveAsync(
+            settings,
+            coreStore,
+            manifest,
+            verifyIntegrity: true,
+            ct
+        );
+
+        return new CoreExecutionPreparationResult(resolved, appliedPendingVersion, pendingWarning);
+    }
 
     public async Task<CoreVerifyResult> VerifyAsync(
         string? rawVersion = null,

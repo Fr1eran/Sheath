@@ -96,6 +96,21 @@ internal sealed class ProfilesManifestDto
         = new(StringComparer.OrdinalIgnoreCase);
 }
 
+internal sealed class RunStateDto
+{
+    public int SchemaVersion { get; set; } = SheathJsonContext.SupportedSchemaVersion;
+    public int Pid { get; set; }
+    public long StartTimeTicks { get; set; }
+    public string ConfigPath { get; set; } = string.Empty;
+    public bool IsDirectory { get; set; }
+    public string? WorkingDirectory { get; set; }
+    public bool Elevated { get; set; }
+    public string? LogPath { get; set; }
+    public DateTimeOffset StartedAtUtc { get; set; }
+    public string? CoreVersion { get; set; }
+    public CoreChannel? CoreChannel { get; set; }
+}
+
 [JsonSourceGenerationOptions(
     AllowDuplicateProperties = false,
     PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower,
@@ -108,6 +123,7 @@ internal sealed class ProfilesManifestDto
 [JsonSerializable(typeof(GitHubReleaseDto))]
 [JsonSerializable(typeof(GitHubReleaseDto[]))]
 [JsonSerializable(typeof(ProfilesManifestDto))]
+[JsonSerializable(typeof(RunStateDto))]
 internal sealed partial class SheathJsonContext : JsonSerializerContext
 {
     internal const int SupportedSchemaVersion = 1;

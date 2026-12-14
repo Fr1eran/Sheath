@@ -55,6 +55,15 @@ internal sealed class SheathPaths
     public string GetCoreStateDir(string coreId = DefaultCoreId) =>
         Path.Combine(DataRoot, "state", coreId);
 
+    public string GetRunStateFilePath(string coreId = DefaultCoreId) =>
+        Path.Combine(GetCoreStateDir(coreId), "run-state.json");
+
+    public string GetRunLogFilePath(string coreId = DefaultCoreId) =>
+        Path.Combine(GetCoreStateDir(coreId), "sing-box.log");
+
+    public string GetRunLockFilePath(string coreId = DefaultCoreId) =>
+        Path.Combine(GetCoreStateDir(coreId), ".lock");
+
     public string GetProfilesDir(string coreId = DefaultCoreId) =>
         Path.Combine(ConfigRoot, "profiles", coreId);
 

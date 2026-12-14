@@ -394,6 +394,121 @@ public sealed class CoreManagerTests : IDisposable
         Assert.Null(manifest.Stable.PreviousVersion);
     }
 
+    [Fact]
+    public async Task PrepareForExecution_AppliesPendingUpgradeAndVerifiesIntegrity()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.0", ct);
+        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.1", ct);
+        await _coreStore.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
+        await _coreStore.StagePendingAsync(CoreChannel.Stable, "1.14.1", ct);
+
+        CoreManager manager = CreateManager(new FakeProcessRunner(new ProcessResult(0, string.Empty, string.Empty)));
+        CoreExecutionPreparationResult result = await manager.PrepareForExecutionAsync(ct);
+
+        Assert.Equal("1.14.1", result.AppliedPendingVersion);
+        Assert.Null(result.PendingWarning);
+        Assert.Equal(CoreSource.Managed, result.CoreBinary.Source);
+        Assert.Equal(CoreChannel.Stable, result.CoreBinary.Channel);
+        Assert.Equal("1.14.1", result.CoreBinary.Version);
+        Assert.True(File.Exists(_paths.GetRunLockFilePath()));
+    }
+
+    [Fact]
+    public async Task PrepareForExecution_CorruptPending_ClearsPendingWithWarningAndResolvesCurrent()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.0", ct);
+        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.1", ct);
+        await _coreStore.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
+        await _coreStore.StagePendingAsync(CoreChannel.Stable, "1.14.1", ct);
+        File.Delete(_paths.GetChannelVersionBinaryPath(CoreChannel.Stable, "1.14.1"));
+
+        CoreManager manager = CreateManager(new FakeProcessRunner(new ProcessResult(0, string.Empty, string.Empty)));
+        CoreExecutionPreparationResult result = await manager.PrepareForExecutionAsync(ct);
+
+        Assert.Null(result.AppliedPendingVersion);
+        Assert.NotNull(result.PendingWarning);
+        Assert.Contains("1.14.1", result.PendingWarning);
+        Assert.Equal("1.14.0", result.CoreBinary.Version);
+
+        CoreManifestDto manifest = await _coreStore.LoadManifestAsync(ct);
+        Assert.Null(manifest.Stable.PendingVersion);
+    }
+
+    [Fact]
+    public async Task PrepareForExecution_PreferSystemCore_SkipsPendingUpgradeAndResolvesSystem()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.0", ct);
+        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.1", ct);
+        await _coreStore.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
+        await _coreStore.StagePendingAsync(CoreChannel.Stable, "1.14.1", ct);
+        await _settingsStore.SetPreferSystemCoreAsync(true, ct: ct);
+
+        string systemDir = Path.Combine(_tempRoot, "sysbin");
+        Directory.CreateDirectory(systemDir);
+        string systemBin = Path.Combine(systemDir, SheathPaths.CoreExecutableName);
+        await File.WriteAllTextAsync(systemBin, "system-sing-box", ct);
+        File.SetUnixFileMode(
+            systemBin,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+        );
+
+        var locator = new CoreLocator(_paths, pathOverride: systemDir);
+        CoreManager manager = CreateManager(
+            new FakeProcessRunner(new ProcessResult(0, string.Empty, string.Empty)),
+            locator
+        );
+
+        CoreExecutionPreparationResult result = await manager.PrepareForExecutionAsync(ct);
+
+        Assert.Null(result.AppliedPendingVersion);
+        Assert.Null(result.PendingWarning);
+        Assert.Equal(CoreSource.Path, result.CoreBinary.Source);
+        Assert.Equal(systemBin, result.CoreBinary.BinaryPath);
+
+        CoreManifestDto manifest = await _coreStore.LoadManifestAsync(ct);
+        Assert.Equal("1.14.1", manifest.Stable.PendingVersion);
+    }
+
+    [Fact]
+    public async Task PrepareForExecution_TamperedActiveBinary_ThrowsInvalidDataException()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.0", ct);
+        await _coreStore.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
+        await File.WriteAllTextAsync(
+            _paths.GetChannelVersionBinaryPath(CoreChannel.Stable, "1.14.0"),
+            "tampered",
+            ct
+        );
+
+        CoreManager manager = CreateManager(new FakeProcessRunner(new ProcessResult(0, string.Empty, string.Empty)));
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => manager.PrepareForExecutionAsync(ct));
+    }
+
     private CoreManager CreateManager(IProcessRunner runner, CoreLocator? locator = null) =>
         new(
             _paths,
