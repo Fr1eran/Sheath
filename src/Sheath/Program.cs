@@ -1,8 +1,12 @@
 using System.CommandLine;
+using System.CommandLine.Help;
 using System.Runtime.CompilerServices;
 using Sheath.Cli;
 using Sheath.Core;
 using Sheath.Orchestration;
+using Sheath.Platform;
+using Sheath.Platform.Linux;
+using Sheath.Platform.Windows;
 
 [assembly: DisableRuntimeMarshalling]
 
@@ -22,7 +26,13 @@ internal static class Program
     {
         var runtime = new SheathRuntime(paths, output);
         var rootCommand = BuildRootCommand(runtime, out _);
-        return await InvokeAsync(rootCommand, args, runtime.Output, invocationConfig, ct);
+        return await InvokeAsync(
+            rootCommand,
+            args,
+            runtime.Output,
+            invocationConfig,
+            ct,
+            runtime.ProcessPlatform);
     }
 
     internal static async Task<int> InvokeAsync(
@@ -30,9 +40,13 @@ internal static class Program
         string[] args,
         CliOutput output,
         InvocationConfiguration? invocationConfig = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IProcessPlatform? processPlatform = null)
     {
         var parseResult = rootCommand.Parse(args);
+        IProcessPlatform effectivePlatform = processPlatform ?? (OperatingSystem.IsWindows()
+            ? new WindowsProcessPlatform()
+            : new LinuxProcessPlatform());
 
         InvocationConfiguration effectiveConfig = invocationConfig is null
             ? new InvocationConfiguration { EnableDefaultExceptionHandler = false }
@@ -46,6 +60,11 @@ internal static class Program
 
         try
         {
+            if (parseResult.Errors.Count == 0 && !IsHelpOrVersionAction(rootCommand, parseResult))
+            {
+                effectivePlatform.EnsureNotSudoInvocation();
+            }
+
             int exitCode = await parseResult.InvokeAsync(effectiveConfig, ct);
             return parseResult.Errors.Count > 0 ? ExitCodes.InvalidArguments : exitCode;
         }
@@ -53,6 +72,11 @@ internal static class Program
         {
             output.WriteError(ex.Message, ex.Hint);
             return ex.ExitCode;
+        }
+        catch (RuntimeAlreadyRunningException ex)
+        {
+            output.WriteError(ex.Message);
+            return ExitCodes.GeneralError;
         }
         catch (Exception ex) when (ex is ArgumentException or ConfigDisambiguationRequiredException)
         {
@@ -101,6 +125,10 @@ internal static class Program
             yesOption,
             CoreCommand.Build(runtime, yesOption),
             ProfileCommands.Build(runtime, yesOption),
+            RunCommand.Build(runtime, yesOption),
+            StatusCommand.Build(runtime, yesOption),
+            StopCommand.Build(runtime, yesOption),
+            LogsCommand.Build(runtime),
         };
 
         rootCommand.SetAction(async (_, ct) =>
@@ -122,4 +150,9 @@ internal static class Program
 
         return rootCommand;
     }
+
+    private static bool IsHelpOrVersionAction(RootCommand rootCommand, ParseResult parseResult) =>
+        parseResult.Action is HelpAction
+        || rootCommand.Options.OfType<VersionOption>()
+            .Any(v => ReferenceEquals(parseResult.Action, v.Action));
 }
