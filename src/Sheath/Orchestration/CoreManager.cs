@@ -537,7 +537,13 @@ internal sealed class CoreManager(
     )
     {
         await using FileLock _ = await FileLock.AcquireAsync(paths.GetRunLockFilePath(coreId), ct: ct);
+        return await PrepareForExecutionUnlockedAsync(ct);
+    }
 
+    internal async Task<CoreExecutionPreparationResult> PrepareForExecutionUnlockedAsync(
+        CancellationToken ct = default
+    )
+    {
         SheathSettingsDto settings = await settingsStore.LoadAsync(ct);
         bool preferSystemCore = SettingsStore.GetPreferSystemCore(settings, coreId);
         CoreManifestDto manifest = await coreStore.LoadManifestAsync(ct);
