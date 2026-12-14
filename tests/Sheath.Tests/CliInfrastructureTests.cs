@@ -3,6 +3,10 @@ using System.ComponentModel;
 using Sheath.Cli;
 using Sheath.Core;
 using Sheath.Orchestration;
+using Sheath.Platform;
+using Sheath.Platform.Linux;
+using Sheath.Platform.Windows;
+using Spectre.Console;
 
 namespace Sheath.Tests;
 
@@ -346,5 +350,94 @@ public sealed class CliInfrastructureTests : IDisposable
         Assert.Equal(ExitCodes.GeneralError, tceCode);
         Assert.Contains("ERROR:", tceErr);
         Assert.DoesNotContain("Operation cancelled.", tceErr);
+    }
+
+    [Fact]
+    public void CliOutput_WriteTree_StructuredModel_RendersPlainIndentedLinesWithoutAnsiInNonTty()
+    {
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        var output = new CliOutput(stdout, stderr, isInputRedirected: true);
+
+        var tree = new CliTreeNode(
+            "sheath status",
+            Children:
+            [
+                new CliTreeNode(
+                    "Runtime",
+                    Children:
+                    [
+                        new CliTreeNode("State", "running"),
+                        new CliTreeNode("Listen", "[::1]:8080"),
+                    ]),
+                new CliTreeNode("Core", "1.14.9 (stable)"),
+            ]);
+
+        output.WriteTree(tree);
+
+        string outText = stdout.ToString();
+        Assert.DoesNotContain("\u001b[", outText, StringComparison.Ordinal);
+        Assert.Empty(stderr.ToString());
+
+        string[] lines = outText
+            .TrimEnd('\r', '\n')
+            .Split(["\r\n", "\n"], StringSplitOptions.None);
+
+        Assert.Equal(
+            [
+                "sheath status",
+                "  Runtime",
+                "    State: running",
+                "    Listen: [::1]:8080",
+                "  Core: 1.14.9 (stable)",
+            ],
+            lines);
+    }
+
+    [Fact]
+    public void CliOutput_WriteTree_SpectreTree_UsesAsciiGuideInNonTty()
+    {
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        var output = new CliOutput(stdout, stderr, isInputRedirected: true);
+
+        var tree = new Tree("Root");
+        tree.AddNode("Child: value");
+
+        output.WriteTree(tree);
+
+        string outText = stdout.ToString();
+        Assert.Equal(TreeGuide.Ascii, tree.Guide);
+        Assert.DoesNotContain("\u001b[", outText, StringComparison.Ordinal);
+        Assert.Contains("Root", outText);
+        Assert.Contains("Child: value", outText);
+    }
+
+    [Fact]
+    public void SheathRuntime_DefaultsAndFactoryHelpers_CreateExpectedInstances()
+    {
+        var paths = new SheathPaths(
+            dataRoot: Path.Combine(_tempRoot, "data"),
+            configRoot: Path.Combine(_tempRoot, "config"));
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        var output = new CliOutput(stdout, stderr, isInputRedirected: true);
+
+        var runtime = new SheathRuntime(paths, output);
+
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.IsType<WindowsProcessPlatform>(runtime.ProcessPlatform);
+        }
+        else
+        {
+            Assert.IsType<LinuxProcessPlatform>(runtime.ProcessPlatform);
+        }
+
+        Assert.IsType<DetachedProcessBackend>(runtime.RuntimeBackend);
+        Assert.Equal(SheathPaths.DefaultCoreId, runtime.CoreId);
+        Assert.NotNull(runtime.CreateCoreManager());
+        Assert.NotNull(runtime.CreateConfigResolver());
+        Assert.NotNull(runtime.CreateRunManager());
     }
 }

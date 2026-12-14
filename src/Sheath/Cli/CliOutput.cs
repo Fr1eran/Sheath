@@ -2,6 +2,12 @@ using Spectre.Console;
 
 namespace Sheath.Cli;
 
+internal sealed record CliTreeNode(
+    string Label,
+    string? Value = null,
+    IReadOnlyList<CliTreeNode>? Children = null
+);
+
 internal sealed class CliOutput(
     TextWriter? stdout = null,
     TextWriter? stderr = null,
@@ -16,6 +22,8 @@ internal sealed class CliOutput(
     public bool IsInteractive => _outConsole.Profile.Capabilities.Interactive;
 
     public bool CanPrompt => IsInteractive && !_isInputRedirected;
+
+    private bool UseRichOutput => IsInteractive && _outConsole.Profile.Capabilities.Ansi;
 
     private static IAnsiConsole CreateConsole(TextWriter writer) =>
         AnsiConsole.Create(new AnsiConsoleSettings { Out = new AnsiConsoleOutput(writer) });
@@ -42,6 +50,77 @@ internal sealed class CliOutput(
         }
 
         _outConsole.Write(table);
+    }
+
+    public void WriteTree(Tree tree)
+    {
+        ArgumentNullException.ThrowIfNull(tree);
+
+        if (!UseRichOutput)
+        {
+            tree.Guide = TreeGuide.Ascii;
+        }
+
+        _outConsole.Write(tree);
+    }
+
+    public void WriteTree(CliTreeNode root)
+    {
+        ArgumentNullException.ThrowIfNull(root);
+
+        if (!UseRichOutput)
+        {
+            WritePlainTreeNode(root, depth: 0);
+            return;
+        }
+
+        var tree = new Tree(FormatTreeNodeMarkup(root, isRoot: true));
+        if (root.Children is { Count: > 0 } children)
+        {
+            AddRichTreeNodes(tree, children);
+        }
+
+        _outConsole.Write(tree);
+    }
+
+    private void WritePlainTreeNode(CliTreeNode node, int depth)
+    {
+        string indent = depth > 0 ? new string(' ', depth * 2) : string.Empty;
+        string line = node.Value is null
+            ? $"{indent}{node.Label}"
+            : $"{indent}{node.Label}: {node.Value}";
+        WriteInfo(line);
+
+        if (node.Children is not { Count: > 0 } children)
+        {
+            return;
+        }
+
+        foreach (CliTreeNode child in children)
+        {
+            WritePlainTreeNode(child, depth + 1);
+        }
+    }
+
+    private static void AddRichTreeNodes(IHasTreeNodes parent, IReadOnlyList<CliTreeNode> children)
+    {
+        foreach (CliTreeNode child in children)
+        {
+            TreeNode childNode = parent.AddNode(FormatTreeNodeMarkup(child, isRoot: false));
+            if (child.Children is { Count: > 0 } grandChildren)
+            {
+                AddRichTreeNodes(childNode, grandChildren);
+            }
+        }
+    }
+
+    private static Markup FormatTreeNodeMarkup(CliTreeNode node, bool isRoot)
+    {
+        string escapedLabel = Markup.Escape(node.Label);
+        string labelMarkup = isRoot ? $"[bold]{escapedLabel}[/]" : escapedLabel;
+        return node.Value is null
+            ? new Markup(labelMarkup)
+            : new Markup($"{labelMarkup}: {Markup.Escape(node.Value)}");
     }
 
     public void WriteRawLine(string line) => _stdout.WriteLine(line);
