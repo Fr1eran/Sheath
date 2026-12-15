@@ -211,7 +211,16 @@ public sealed class LinuxServicePlatformTests : IDisposable
         );
 
         Assert.Equal(explicitStateDir, outcome.EffectiveStateDirectory);
-        Assert.Equal(explicitStateDir, procPlatform.LastCheckedStateDir);
+        Assert.Contains(
+            runner.Calls,
+            c => c.Program == "runuser"
+                && c.Args.SequenceEqual(["-u", "sing-box", "--", "test", "-w", explicitStateDir, "-a", "-x", explicitStateDir])
+        );
+        Assert.Contains(
+            runner.Calls,
+            c => c.Program == "runuser"
+                && c.Args.SequenceEqual(["-u", "sing-box", "--", _paths.SystemServiceBinaryPath, "check", "-C", Path.Combine(_tempRoot, "conf-dir"), "-D", explicitStateDir])
+        );
 
         string unitText = File.ReadAllText(_paths.SystemSystemdUnitPath);
         Assert.DoesNotContain("StateDirectory=sheath", unitText);

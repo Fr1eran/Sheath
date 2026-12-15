@@ -58,6 +58,7 @@ internal sealed class CoreStore(SheathPaths paths)
         string version,
         string sha256,
         int maxKeep = SheathSettingsDto.DefaultMaxKeepVersions,
+        IEnumerable<string>? additionalProtectedVersions = null,
         CancellationToken ct = default
     )
     {
@@ -66,7 +67,7 @@ internal sealed class CoreStore(SheathPaths paths)
         var manifest = await LoadManifestAsync(ct);
         RegisterInMemory(manifest, version, sha256);
         await ActivateInMemoryAsync(manifest, version, ct);
-        CorePruneResult pruneResult = PruneInMemory(manifest, maxKeep);
+        CorePruneResult pruneResult = PruneInMemory(manifest, maxKeep, additionalProtectedVersions);
         await SaveManifestAsync(manifest, ct);
         return pruneResult;
     }
@@ -78,6 +79,7 @@ internal sealed class CoreStore(SheathPaths paths)
     public async Task<CorePruneResult> ActivateAndPruneAsync(
         string version,
         int maxKeep = SheathSettingsDto.DefaultMaxKeepVersions,
+        IEnumerable<string>? additionalProtectedVersions = null,
         CancellationToken ct = default
     )
     {
@@ -85,7 +87,7 @@ internal sealed class CoreStore(SheathPaths paths)
 
         var manifest = await LoadManifestAsync(ct);
         await ActivateInMemoryAsync(manifest, version, ct);
-        CorePruneResult pruneResult = PruneInMemory(manifest, maxKeep);
+        CorePruneResult pruneResult = PruneInMemory(manifest, maxKeep, additionalProtectedVersions);
         await SaveManifestAsync(manifest, ct);
         return pruneResult;
     }
@@ -216,12 +218,26 @@ internal sealed class CoreStore(SheathPaths paths)
         manifest.CurrentVersion = version;
     }
 
-    private CorePruneResult PruneInMemory(CoreManifestDto manifest, int maxKeep)
+    private CorePruneResult PruneInMemory(
+        CoreManifestDto manifest,
+        int maxKeep,
+        IEnumerable<string>? additionalProtectedVersions = null
+    )
     {
         var protectedVersions = BuildProtectedSet(
             manifest.CurrentVersion,
             manifest.PreviousVersion
         );
+        if (additionalProtectedVersions is not null)
+        {
+            foreach (string version in additionalProtectedVersions)
+            {
+                if (!string.IsNullOrWhiteSpace(version))
+                {
+                    protectedVersions.Add(version);
+                }
+            }
+        }
 
         var protectedCount = manifest.Versions.Count(kv =>
             IsProtected(kv, protectedVersions)

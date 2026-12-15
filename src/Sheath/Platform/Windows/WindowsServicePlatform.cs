@@ -50,4 +50,12 @@ internal sealed class WindowsServicePlatform : IServicePlatform
         int lines,
         CancellationToken ct = default
     ) => throw NotImplemented();
+
+    public Task<IReadOnlyList<string>> ValidateSystemConfigAsync(
+        string coreBinaryPath,
+        string configPath,
+        bool isConfigDirectory,
+        string? workingDirectory,
+        CancellationToken ct = default
+    ) => throw NotImplemented();
 }

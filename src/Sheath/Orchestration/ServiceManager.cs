@@ -130,6 +130,11 @@ internal sealed class ServiceManager(
 
     public ServiceScope ResolveExistingScope(ServiceScope? requestedScope)
     {
+        if (requestedScope == ServiceScope.User)
+        {
+            processPlatform.EnsureNotSudoInvocation();
+        }
+
         if (requestedScope is { } explicitScope)
         {
             if (!IsScopeInstalled(explicitScope))
@@ -145,8 +150,9 @@ internal sealed class ServiceManager(
             return explicitScope;
         }
 
+        bool isSudo = processPlatform.IsSudoInvocation();
         bool systemInstalled = IsScopeInstalled(ServiceScope.System);
-        bool userInstalled = IsScopeInstalled(ServiceScope.User);
+        bool userInstalled = !isSudo && IsScopeInstalled(ServiceScope.User);
 
         return (systemInstalled, userInstalled) switch
         {
@@ -173,6 +179,10 @@ internal sealed class ServiceManager(
         ServiceScope scope = ResolveExistingScope(requestedScope);
         await servicePlatform.RemoveAsync(scope, ct);
         manifestStore.Delete(scope);
+        if (scope == ServiceScope.System)
+        {
+            TryDeleteDirectoryIfEmpty(paths.SystemScopeLibDir);
+        }
         return scope;
     }
 
@@ -186,13 +196,7 @@ internal sealed class ServiceManager(
         ServiceScope scope = ResolveExistingScope(requestedScope);
         ServiceManifestDto manifest = await LoadRequiredManifestAsync(scope, ct);
 
-        await EnsureConfigValidAsync(
-            manifest.CoreBinaryPath,
-            manifest.ConfigPath,
-            manifest.IsConfigDirectory,
-            Directory.Exists(manifest.WorkingDirectory) ? manifest.WorkingDirectory : null,
-            ct
-        );
+        await ValidateServiceConfigAsync(scope, manifest, ct);
 
         CoreDriftInfo? drift = await DetectCoreDriftAsync(manifest, ct);
         await servicePlatform.StartAsync(scope, timeout, noWait, ct);
@@ -222,13 +226,7 @@ internal sealed class ServiceManager(
         ServiceScope scope = ResolveExistingScope(requestedScope);
         ServiceManifestDto manifest = await LoadRequiredManifestAsync(scope, ct);
 
-        await EnsureConfigValidAsync(
-            manifest.CoreBinaryPath,
-            manifest.ConfigPath,
-            manifest.IsConfigDirectory,
-            Directory.Exists(manifest.WorkingDirectory) ? manifest.WorkingDirectory : null,
-            ct
-        );
+        await ValidateServiceConfigAsync(scope, manifest, ct);
 
         CoreDriftInfo? drift = await DetectCoreDriftAsync(manifest, ct);
         await servicePlatform.RestartAsync(scope, timeout, noWait, ct);
@@ -322,6 +320,67 @@ internal sealed class ServiceManager(
                 "Configuration check failed.",
                 string.IsNullOrWhiteSpace(result.Output) ? null : result.Output
             );
+        }
+    }
+
+    private async Task ValidateServiceConfigAsync(
+        ServiceScope scope,
+        ServiceManifestDto manifest,
+        CancellationToken ct
+    )
+    {
+        string? workingDir = Directory.Exists(manifest.WorkingDirectory)
+            ? manifest.WorkingDirectory
+            : null;
+
+        if (scope == ServiceScope.System)
+        {
+            IReadOnlyList<string> warnings = await servicePlatform.ValidateSystemConfigAsync(
+                manifest.CoreBinaryPath,
+                manifest.ConfigPath,
+                manifest.IsConfigDirectory,
+                workingDir,
+                ct
+            );
+
+            // If runuser was unavailable (fallback warning returned), still run SingBoxConfigChecker.
+            if (warnings.Count > 0)
+            {
+                await EnsureConfigValidAsync(
+                    manifest.CoreBinaryPath,
+                    manifest.ConfigPath,
+                    manifest.IsConfigDirectory,
+                    workingDir,
+                    ct
+                );
+            }
+
+            return;
+        }
+
+        await EnsureConfigValidAsync(
+            manifest.CoreBinaryPath,
+            manifest.ConfigPath,
+            manifest.IsConfigDirectory,
+            workingDir,
+            ct
+        );
+    }
+
+    private static void TryDeleteDirectoryIfEmpty(string directoryPath)
+    {
+        try
+        {
+            if (Directory.Exists(directoryPath) && !Directory.EnumerateFileSystemEntries(directoryPath).Any())
+            {
+                Directory.Delete(directoryPath, recursive: false);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
         }
     }
 

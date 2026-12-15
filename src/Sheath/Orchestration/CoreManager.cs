@@ -128,9 +128,11 @@ internal sealed class CoreManager(
         settings ??= await settingsStore.LoadAsync(ct);
 
         await coreStore.EnsureVersionIntegrityAsync(manifest, normalizedVersion, ct);
+        IReadOnlyList<string> serviceProtected = await GetUserServiceProtectedVersionsAsync(ct);
         CorePruneResult pruneResult = await coreStore.ActivateAndPruneAsync(
             normalizedVersion,
             settings.MaxKeepVersions,
+            serviceProtected,
             ct
         );
 
@@ -215,12 +217,14 @@ internal sealed class CoreManager(
     )
     {
         CorePruneResult pruneResult;
+        IReadOnlyList<string> serviceProtected = await GetUserServiceProtectedVersionsAsync(ct);
         if (plan.AlreadyCached)
         {
             await coreStore.EnsureVersionIntegrityAsync(plan.Manifest, plan.Asset.Version, ct);
             pruneResult = await coreStore.ActivateAndPruneAsync(
                 plan.Asset.Version,
                 plan.Settings.MaxKeepVersions,
+                serviceProtected,
                 ct
             );
         }
@@ -237,6 +241,7 @@ internal sealed class CoreManager(
                 plan.Asset.Version,
                 sha256,
                 maxKeep: plan.Settings.MaxKeepVersions,
+                serviceProtected,
                 ct
             );
         }
@@ -324,12 +329,16 @@ internal sealed class CoreManager(
     )
     {
         IReadOnlyList<string> candidates = await coreStore.GetCleanupCandidatesAsync(ct);
+        string? referencedVersion = await _serviceManifestStore.GetUserServiceCoreVersionAsync(ct);
         List<string> plannedCandidates = [];
         List<string> protectedByService = [];
 
         foreach (string candidate in candidates)
         {
-            if (await _serviceManifestStore.IsCoreVersionReferencedByUserServiceAsync(candidate, ct))
+            if (
+                !string.IsNullOrWhiteSpace(referencedVersion)
+                && string.Equals(candidate, referencedVersion, StringComparison.OrdinalIgnoreCase)
+            )
             {
                 protectedByService.Add(candidate);
             }
@@ -358,6 +367,14 @@ internal sealed class CoreManager(
             RemovedVersions: result.RemovedVersions,
             SkippedVersions: skipped
         );
+    }
+
+    private async Task<IReadOnlyList<string>> GetUserServiceProtectedVersionsAsync(
+        CancellationToken ct
+    )
+    {
+        string? referenced = await _serviceManifestStore.GetUserServiceCoreVersionAsync(ct);
+        return string.IsNullOrWhiteSpace(referenced) ? [] : [referenced];
     }
 
     private async Task<string> DownloadExtractAndInspectAsync(

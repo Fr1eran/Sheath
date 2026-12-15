@@ -107,6 +107,7 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         if (scope == ServiceScope.System)
         {
             StoreHelper.TryDeleteFile(_paths.SystemServiceBinaryPath);
+            StoreHelper.TryDeleteFile(_sysusersConfPath);
         }
 
         await RunSystemctlAsync(scope, ["daemon-reload"], ct);
@@ -323,12 +324,6 @@ internal sealed class LinuxServicePlatform : IServicePlatform
             ? _paths.SystemDefaultStateDir
             : Path.GetFullPath(request.StateDirectory!);
 
-        if (!useDefaultStateDir)
-        {
-            Directory.CreateDirectory(effectiveStateDir);
-            _processPlatform.EnsureStateDirectoryWritable(effectiveStateDir);
-        }
-
         string unitContent = BuildSystemUnitContent(
             _paths.SystemServiceBinaryPath,
             request.ConfigPath,
@@ -346,6 +341,21 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         );
 
         await ApplySeLinuxContextAsync(warnings, ct);
+
+        if (!useDefaultStateDir)
+        {
+            Directory.CreateDirectory(effectiveStateDir);
+            await ValidateDirectoryAccessibleAsServiceUserAsync(effectiveStateDir, warnings, ct);
+        }
+
+        IReadOnlyList<string> checkWarnings = await ValidateSystemConfigAsync(
+            _paths.SystemServiceBinaryPath,
+            request.ConfigPath,
+            request.IsConfigDirectory,
+            !useDefaultStateDir ? effectiveStateDir : null,
+            ct
+        );
+        warnings.AddRange(checkWarnings);
 
         await RunSystemctlAsync(ServiceScope.System, ["daemon-reload"], ct);
         if (request.Enable)
@@ -773,11 +783,88 @@ internal sealed class LinuxServicePlatform : IServicePlatform
             ct
         );
 
+    public async Task<IReadOnlyList<string>> ValidateSystemConfigAsync(
+        string coreBinaryPath,
+        string configPath,
+        bool isConfigDirectory,
+        string? workingDirectory,
+        CancellationToken ct = default
+    )
+    {
+        List<string> warnings = [];
+        List<string> args =
+        [
+            "-u",
+            ServiceUserName,
+            "--",
+            coreBinaryPath,
+            "check",
+            isConfigDirectory ? "-C" : "-c",
+            configPath,
+        ];
+
+        if (!string.IsNullOrWhiteSpace(workingDirectory))
+        {
+            args.Add("-D");
+            args.Add(workingDirectory);
+        }
+
+        ProcessResult? result = await RunOptionalProcessAsync("runuser", args, ct);
+        if (result is null)
+        {
+            warnings.Add(
+                $"'runuser' was not found; skipped running 'sing-box check' as service user '{ServiceUserName}'."
+            );
+            return warnings;
+        }
+
+        if (result.ExitCode != 0)
+        {
+            string details = FirstNonEmpty(result.StandardError, result.StandardOutput);
+            throw new CliCommandException(
+                ExitCodes.ConfigCheckFailed,
+                $"Configuration check as service user '{ServiceUserName}' failed.",
+                string.IsNullOrWhiteSpace(details) ? null : details
+            );
+        }
+
+        return warnings;
+    }
+
+    private async Task ValidateDirectoryAccessibleAsServiceUserAsync(
+        string stateDir,
+        List<string> warnings,
+        CancellationToken ct
+    )
+    {
+        ProcessResult? result = await RunOptionalProcessAsync(
+            "runuser",
+            ["-u", ServiceUserName, "--", "test", "-w", stateDir, "-a", "-x", stateDir],
+            ct
+        );
+        if (result is null)
+        {
+            _processPlatform.EnsureStateDirectoryWritable(stateDir);
+            warnings.Add(
+                $"'runuser' was not found; could not verify write/execute access to '{stateDir}' as '{ServiceUserName}'."
+            );
+            return;
+        }
+
+        if (result.ExitCode != 0)
+        {
+            throw new CliCommandException(
+                ExitCodes.PermissionDenied,
+                $"State directory '{stateDir}' is not writable or traversable by service user '{ServiceUserName}'.",
+                $"Ensure '{ServiceUserName}' has execute (x) permission on parent directories and write (w) permission on '{stateDir}'."
+            );
+        }
+    }
+
     private static bool IsStoppedState(string activeState) =>
         string.Equals(activeState, "inactive", StringComparison.OrdinalIgnoreCase)
         || string.Equals(activeState, "failed", StringComparison.OrdinalIgnoreCase)
-        || string.Equals(activeState, "deactivating", StringComparison.OrdinalIgnoreCase) is false
-            && string.IsNullOrWhiteSpace(activeState);
+        || string.IsNullOrWhiteSpace(activeState);
 
     private static string GetProperty(Dictionary<string, string> props, string key) =>
         props.TryGetValue(key, out string? value) ? value : string.Empty;

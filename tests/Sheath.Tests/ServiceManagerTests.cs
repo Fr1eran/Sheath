@@ -118,6 +118,28 @@ public sealed class ServiceManagerTests : IDisposable
     }
 
     [Fact]
+    public async Task StartAsync_UserScopeUnderSudo_ThrowsExitCode4BeforeServiceUnavailable()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var platform = new FakeServicePlatform();
+        var manager = CreateManager(
+            platform,
+            processPlatform: new FakeProcessPlatform(isSudo: true),
+            isPrivilegedProcess: () => true
+        );
+
+        CliCommandException ex = await Assert.ThrowsAsync<CliCommandException>(() =>
+            manager.StartAsync(
+                ServiceScope.User,
+                TimeSpan.FromSeconds(5),
+                noWait: false,
+                ct
+            )
+        );
+        Assert.Equal(ExitCodes.PermissionDenied, ex.ExitCode);
+    }
+
+    [Fact]
     public async Task InstallAsync_ConfigCheckFails_ThrowsExitCode3WithoutInstallingOrSavingManifest()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -563,5 +585,17 @@ internal sealed class FakeServicePlatform : IServicePlatform
     {
         Calls.Add($"logs:{scope}:{follow}:{lines}");
         return Task.FromResult(LogsExitCode);
+    }
+
+    public Task<IReadOnlyList<string>> ValidateSystemConfigAsync(
+        string coreBinaryPath,
+        string configPath,
+        bool isConfigDirectory,
+        string? workingDirectory,
+        CancellationToken ct = default
+    )
+    {
+        Calls.Add($"validate:{coreBinaryPath}");
+        return Task.FromResult<IReadOnlyList<string>>([]);
     }
 }

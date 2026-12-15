@@ -71,4 +71,12 @@ internal interface IServicePlatform
         int lines,
         CancellationToken ct = default
     );
+
+    Task<IReadOnlyList<string>> ValidateSystemConfigAsync(
+        string coreBinaryPath,
+        string configPath,
+        bool isConfigDirectory,
+        string? workingDirectory,
+        CancellationToken ct = default
+    );
 }
