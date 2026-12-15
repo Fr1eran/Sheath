@@ -59,6 +59,69 @@ public sealed class CliInfrastructureTests : IDisposable
     }
 
     [Fact]
+    public void CliOutput_WithTermXterm256Color_AndStringWriters_DisablesAnsiAndInteractive()
+    {
+        string? originalTerm = Environment.GetEnvironmentVariable("TERM");
+        try
+        {
+            Environment.SetEnvironmentVariable("TERM", "xterm-256color");
+
+            using var stdout = new StringWriter();
+            using var stderr = new StringWriter();
+            var output = new CliOutput(stdout, stderr, isInputRedirected: false);
+
+            Assert.False(output.IsInteractive);
+            Assert.False(output.CanPrompt);
+
+            output.WriteSuccess("success");
+            output.WriteInfo("info");
+            output.WriteWarning("warn");
+            output.WriteError("error", "reason");
+
+            var table = new Table();
+            table.AddColumn("Name");
+            table.AddRow("[green]core[/]");
+            output.WriteTable(table);
+            Assert.Equal(TableBorder.Simple, table.Border);
+
+            output.WriteTree(new CliTreeNode("Root", Children: [new CliTreeNode("Key", "value")]));
+            output.WriteKeyValuePanel("Summary", [("State", "running")]);
+
+            string outText = stdout.ToString();
+            string errText = stderr.ToString();
+
+            Assert.DoesNotContain("\u001b[", outText, StringComparison.Ordinal);
+            Assert.DoesNotContain("\u001b[", errText, StringComparison.Ordinal);
+            Assert.Contains("OK: success", outText);
+            Assert.Contains("State: running", outText);
+            Assert.Contains("WARN: warn", errText);
+            Assert.Contains("ERROR: error (reason)", errText);
+
+            using var isolatedStderr = new StringWriter();
+            var stderrOnlyRedirected = new CliOutput(Console.Out, isolatedStderr, isInputRedirected: true);
+            stderrOnlyRedirected.WriteWarning("isolated warn");
+            stderrOnlyRedirected.WriteError("isolated error", "detail");
+            string isolatedErrText = isolatedStderr.ToString();
+            Assert.DoesNotContain("\u001b[", isolatedErrText, StringComparison.Ordinal);
+            Assert.Contains("WARN: isolated warn", isolatedErrText);
+            Assert.Contains("ERROR: isolated error (detail)", isolatedErrText);
+
+            using var isolatedStdout = new StringWriter();
+            var stdoutOnlyRedirected = new CliOutput(isolatedStdout, Console.Error, isInputRedirected: false);
+            Assert.False(stdoutOnlyRedirected.IsInteractive);
+            Assert.False(stdoutOnlyRedirected.CanPrompt);
+            stdoutOnlyRedirected.WriteSuccess("isolated success");
+            string isolatedOutText = isolatedStdout.ToString();
+            Assert.DoesNotContain("\u001b[", isolatedOutText, StringComparison.Ordinal);
+            Assert.Contains("OK: isolated success", isolatedOutText);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TERM", originalTerm);
+        }
+    }
+
+    [Fact]
     public void CliOutput_EscapesMarkupBracketsSafely()
     {
         using var stdout = new StringWriter();

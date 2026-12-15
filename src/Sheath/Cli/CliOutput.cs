@@ -8,16 +8,29 @@ internal sealed record CliTreeNode(
     IReadOnlyList<CliTreeNode>? Children = null
 );
 
-internal sealed class CliOutput(
-    TextWriter? stdout = null,
-    TextWriter? stderr = null,
-    bool? isInputRedirected = null)
+internal sealed class CliOutput
 {
-    private readonly IAnsiConsole _errConsole = CreateConsole(stderr ?? Console.Error);
-    private readonly bool _isInputRedirected = isInputRedirected ?? Console.IsInputRedirected;
-    private readonly IAnsiConsole _outConsole = CreateConsole(stdout ?? Console.Out);
-    private readonly TextWriter _stderr = stderr ?? Console.Error;
-    private readonly TextWriter _stdout = stdout ?? Console.Out;
+    private readonly IAnsiConsole _errConsole;
+    private readonly bool _isInputRedirected;
+    private readonly IAnsiConsole _outConsole;
+    private readonly TextWriter _stderr;
+    private readonly TextWriter _stdout;
+
+    public CliOutput(
+        TextWriter? stdout = null,
+        TextWriter? stderr = null,
+        bool? isInputRedirected = null)
+    {
+        _stdout = stdout ?? Console.Out;
+        _stderr = stderr ?? Console.Error;
+        _isInputRedirected = isInputRedirected ?? Console.IsInputRedirected;
+        _outConsole = CreateConsole(
+            _stdout,
+            isUnredirectedConsole: ReferenceEquals(_stdout, Console.Out) && !Console.IsOutputRedirected);
+        _errConsole = CreateConsole(
+            _stderr,
+            isUnredirectedConsole: ReferenceEquals(_stderr, Console.Error) && !Console.IsErrorRedirected);
+    }
 
     public bool IsInteractive => _outConsole.Profile.Capabilities.Interactive;
 
@@ -25,8 +38,22 @@ internal sealed class CliOutput(
 
     private bool UseRichOutput => IsInteractive && _outConsole.Profile.Capabilities.Ansi;
 
-    private static IAnsiConsole CreateConsole(TextWriter writer) =>
-        AnsiConsole.Create(new AnsiConsoleSettings { Out = new AnsiConsoleOutput(writer) });
+    private static IAnsiConsole CreateConsole(TextWriter writer, bool isUnredirectedConsole)
+    {
+        var settings = new AnsiConsoleSettings
+        {
+            Out = new AnsiConsoleOutput(writer)
+        };
+
+        if (!isUnredirectedConsole)
+        {
+            settings.Ansi = AnsiSupport.No;
+            settings.ColorSystem = ColorSystemSupport.NoColors;
+            settings.Interactive = InteractionSupport.No;
+        }
+
+        return AnsiConsole.Create(settings);
+    }
 
     public void WriteInfo(string message) => _outConsole.WriteLine(message);
 
