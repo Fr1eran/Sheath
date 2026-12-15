@@ -41,6 +41,7 @@ internal static class StopCommand
             RuntimeStopResult result = await runtime.RuntimeBackend.StopAsync(
                 TimeSpan.FromSeconds(timeoutSeconds),
                 force,
+                runtime.Output.CanPrompt,
                 ct);
 
             switch (result.Outcome)

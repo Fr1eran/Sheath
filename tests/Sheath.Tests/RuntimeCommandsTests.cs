@@ -145,6 +145,122 @@ public sealed class RuntimeCommandsTests : IDisposable
         CommandResult autoYes = await InvokeAsync(["-y", "run", "-c", configPath], platform, new FakeRuntimeBackend());
         Assert.Equal(ExitCodes.Success, autoYes.ExitCode);
         Assert.Equal([false, true], platform.ForegroundElevateCalls);
+        Assert.Equal([false], platform.ElevationValidationCalls);
+    }
+
+    [Fact]
+    public async Task RunCommand_ForegroundElevate_NonInteractive_PassesCanPromptFalse()
+    {
+        string configPath = await SeedExternalCoreAndConfigAsync();
+        var platform = new FakeProcessPlatform();
+
+        CommandResult result = await InvokeAsync(
+            ["run", "--elevate", "-c", configPath],
+            platform,
+            new FakeRuntimeBackend());
+
+        Assert.Equal(ExitCodes.Success, result.ExitCode);
+        Assert.Equal([false], platform.ElevationValidationCalls);
+        Assert.Equal([true], platform.ForegroundElevateCalls);
+    }
+
+    [Fact]
+    public async Task RunCommand_ForegroundElevate_PermissionDenied_WritesMinimalCapabilityHint()
+    {
+        string configPath = await SeedExternalCoreAndConfigAsync();
+        var platform = new FakeProcessPlatform
+        {
+            ForegroundResult = new ForegroundRunResult(
+                1,
+                ["FATAL[0000] configure tun: operation not permitted"],
+                TimeSpan.FromMilliseconds(80)),
+        };
+
+        CommandResult result = await InvokeAsync(
+            ["run", "--elevate", "-c", configPath],
+            platform,
+            new FakeRuntimeBackend());
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Contains("net_admin", result.Stderr, StringComparison.Ordinal);
+        Assert.Contains("net_bind_service", result.Stderr, StringComparison.Ordinal);
+        Assert.Contains("sys_ptrace", result.Stderr, StringComparison.Ordinal);
+        Assert.Contains("dac_read_search", result.Stderr, StringComparison.Ordinal);
+        Assert.Contains("read-only", result.Stderr, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RunCommand_DaemonElevate_PermissionDenied_WritesMinimalCapabilityHint()
+    {
+        string configPath = await SeedExternalCoreAndConfigAsync();
+        var platform = new FakeProcessPlatform
+        {
+            DetachedResult = new DetachedStartResult(12345, 999L),
+            ProbeResult = null,
+            DetachedLogOutput = "FATAL[0000] configure tun: operation not permitted\n",
+        };
+
+        CommandResult result = await InvokeAsync(
+            ["run", "-d", "--elevate", "-c", configPath],
+            platform,
+            new FakeRuntimeBackend());
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Contains("operation not permitted", result.Stderr, StringComparison.Ordinal);
+        Assert.Contains("net_admin", result.Stderr, StringComparison.Ordinal);
+        Assert.Contains("dac_read_search", result.Stderr, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RunCommand_PassiveElevationRetry_PreservesFirstRoundPendingVersionAndWarning()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string configPath = Path.Combine(_tempRoot, "config.json");
+        await File.WriteAllTextAsync(configPath, "{}", ct);
+
+        string v1Dir = _paths.GetChannelVersionDir(CoreChannel.Stable, "1.14.0");
+        string v2Dir = _paths.GetChannelVersionDir(CoreChannel.Stable, "1.14.1");
+        Directory.CreateDirectory(v1Dir);
+        Directory.CreateDirectory(v2Dir);
+        string v1Bin = _paths.GetChannelVersionBinaryPath(CoreChannel.Stable, "1.14.0");
+        string v2Bin = _paths.GetChannelVersionBinaryPath(CoreChannel.Stable, "1.14.1");
+        byte[] v1Bytes = System.Text.Encoding.UTF8.GetBytes("core-1.14.0");
+        byte[] v2Bytes = System.Text.Encoding.UTF8.GetBytes("core-1.14.1");
+        await File.WriteAllBytesAsync(v1Bin, v1Bytes, ct);
+        await File.WriteAllBytesAsync(v2Bin, v2Bytes, ct);
+        if (!OperatingSystem.IsWindows())
+        {
+            const UnixFileMode execMode =
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+            File.SetUnixFileMode(v1Bin, execMode);
+            File.SetUnixFileMode(v2Bin, execMode);
+        }
+
+        var coreStore = new CoreStore(_paths);
+        await coreStore.RegisterInstalledAsync(
+            CoreChannel.Stable,
+            "1.14.0",
+            Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(v1Bytes)),
+            ct: ct);
+        await coreStore.RegisterInstalledAsync(
+            CoreChannel.Stable,
+            "1.14.1",
+            Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(v2Bytes)),
+            ct: ct);
+        await coreStore.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
+        await coreStore.StagePendingAsync(CoreChannel.Stable, "1.14.1", ct);
+
+        var platform = new FakeProcessPlatform
+        {
+            ForegroundHandler = (_, elevate) => elevate
+                ? new ForegroundRunResult(0, [], TimeSpan.FromSeconds(1))
+                : new ForegroundRunResult(1, ["operation not permitted"], TimeSpan.FromMilliseconds(100)),
+        };
+
+        CommandResult result = await InvokeAsync(["-y", "run", "-c", configPath], platform, new FakeRuntimeBackend());
+
+        Assert.Equal(ExitCodes.Success, result.ExitCode);
+        Assert.Contains("Applied pending core version 1.14.1.", result.Stdout);
     }
 
     [Fact]
@@ -271,6 +387,7 @@ public sealed class RuntimeCommandsTests : IDisposable
         Assert.Equal(ExitCodes.Success, stopped.ExitCode);
         Assert.Equal(TimeSpan.FromSeconds(15), backend.LastStopTimeout);
         Assert.True(backend.LastStopForce);
+        Assert.False(backend.LastStopAllowInteractivePrompt);
 
         backend.StopResult = new RuntimeStopResult(RuntimeStopOutcome.NotRunning);
         CommandResult notRunning = await InvokeAsync(["stop"], new FakeProcessPlatform(), backend);
@@ -384,9 +501,11 @@ public sealed class RuntimeCommandsTests : IDisposable
         public bool IsSudo { get; set; }
         public ForegroundRunResult ForegroundResult { get; set; } = new(0, [], TimeSpan.Zero);
         public Func<string, bool, ForegroundRunResult>? ForegroundHandler { get; set; }
+        public string? DetachedLogOutput { get; set; }
         public DetachedStartResult DetachedResult { get; set; } = new(1, 1);
         public (long StartTimeTicks, long RssBytes)? ProbeResult { get; set; }
         public List<bool> ForegroundElevateCalls { get; } = [];
+        public List<bool> ElevationValidationCalls { get; } = [];
 
         public bool IsSudoInvocation() => IsSudo;
 
@@ -398,13 +517,17 @@ public sealed class RuntimeCommandsTests : IDisposable
             }
         }
 
-        public void EnsureStateDirectoryWritable(string stateDir)
+        public void EnsureStateDirectoryWritable(string stateDir, IReadOnlyList<string>? userWritableFilesOnly = null)
         {
         }
 
         public (long StartTimeTicks, long RssBytes)? ProbeProcess(int pid) => ProbeResult;
 
-        public Task ValidateElevationCredentialsAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public Task ValidateElevationCredentialsAsync(bool allowInteractivePrompt, CancellationToken ct = default)
+        {
+            ElevationValidationCalls.Add(allowInteractivePrompt);
+            return Task.CompletedTask;
+        }
 
         public Task<ForegroundRunResult> RunForegroundAsync(
             string executablePath,
@@ -420,21 +543,31 @@ public sealed class RuntimeCommandsTests : IDisposable
             return Task.FromResult(result);
         }
 
-        public Task<DetachedStartResult> StartDetachedAsync(
+        public async Task<DetachedStartResult> StartDetachedAsync(
             string executablePath,
             IReadOnlyList<string> arguments,
             string workingDirectory,
             string logFilePath,
             bool elevate,
-            CancellationToken ct = default) =>
-            Task.FromResult(DetachedResult);
+            CancellationToken ct = default)
+        {
+            if (DetachedLogOutput is not null)
+            {
+                await File.WriteAllTextAsync(logFilePath, DetachedLogOutput, ct);
+            }
+
+            return DetachedResult;
+        }
 
         public Task<bool> SendSignalAsync(
             int pid,
             bool forceKill,
             bool elevated,
+            bool allowInteractivePrompt = false,
             CancellationToken ct = default) =>
             Task.FromResult(true);
+
+        public bool RequiresPrivilegedSignal(int pid) => false;
 
         public bool MatchesPermissionDeniedSignature(IReadOnlyList<string> lines) =>
             lines.Any(static l => l.Contains("operation not permitted", StringComparison.OrdinalIgnoreCase));
@@ -446,6 +579,7 @@ public sealed class RuntimeCommandsTests : IDisposable
         public RuntimeStopResult StopResult { get; set; } = new(RuntimeStopOutcome.NotRunning);
         public TimeSpan? LastStopTimeout { get; private set; }
         public bool LastStopForce { get; private set; }
+        public bool? LastStopAllowInteractivePrompt { get; private set; }
         public IReadOnlyList<string> LogLines { get; set; } = [];
         public Exception? LogException { get; set; }
         public int? LastLogLines { get; private set; }
@@ -457,10 +591,12 @@ public sealed class RuntimeCommandsTests : IDisposable
         public Task<RuntimeStopResult> StopAsync(
             TimeSpan? timeout = null,
             bool force = false,
+            bool allowInteractivePrompt = false,
             CancellationToken ct = default)
         {
             LastStopTimeout = timeout;
             LastStopForce = force;
+            LastStopAllowInteractivePrompt = allowInteractivePrompt;
             return Task.FromResult(StopResult);
         }
 

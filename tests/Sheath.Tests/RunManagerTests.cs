@@ -136,6 +136,68 @@ public sealed class RunManagerTests : IDisposable
         );
         Assert.Equal(1, elevated.ExitCode);
         Assert.False(elevated.ElevationRequired);
+        Assert.NotNull(elevated.ElevatedPermissionHint);
+        Assert.Contains("net_admin", elevated.ElevatedPermissionHint, StringComparison.Ordinal);
+        Assert.Contains("net_bind_service", elevated.ElevatedPermissionHint, StringComparison.Ordinal);
+        Assert.Contains("sys_ptrace", elevated.ElevatedPermissionHint, StringComparison.Ordinal);
+        Assert.Contains("dac_read_search", elevated.ElevatedPermissionHint, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RunAsync_Daemon_Elevate_FastExitWithPermissionDenied_SetsElevatedPermissionHint()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string configFile = await CreateDummyConfigFileAsync(ct);
+        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.0", ct);
+        await _coreStore.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
+
+        var platform = new FakeProcessPlatform
+        {
+            StartDetachedResult = new DetachedStartResult(Pid: 31337, StartTimeTicks: 424242),
+            DetachedLogOutput = "FATAL[0000] open /etc/secret.pem: permission denied\n",
+            ProbeResult = null,
+        };
+        RunManager manager = CreateRunManager(platform);
+
+        RunResult result = await manager.RunAsync(
+            new RunRequest(ConfigFilePath: configFile, Daemon: true, Elevate: true),
+            ct
+        );
+
+        Assert.True(result.Daemon);
+        Assert.Equal(1, result.ExitCode);
+        Assert.False(result.ElevationRequired);
+        Assert.NotNull(result.ElevatedPermissionHint);
+        Assert.Contains("net_admin", result.ElevatedPermissionHint, StringComparison.Ordinal);
+        Assert.Contains("read-only", result.ElevatedPermissionHint, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RunAsync_Foreground_Elevate_NonPermissionError_DoesNotSetElevatedPermissionHint()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string configFile = await CreateDummyConfigFileAsync(ct);
+        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.0", ct);
+        await _coreStore.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
+
+        var platform = new FakeProcessPlatform
+        {
+            ForegroundResult = new ForegroundRunResult(
+                ExitCode: 1,
+                TailLines: ["FATAL[0000] decode config: unexpected EOF"],
+                Elapsed: TimeSpan.FromMilliseconds(50)
+            ),
+        };
+        RunManager manager = CreateRunManager(platform);
+
+        RunResult result = await manager.RunAsync(
+            new RunRequest(ConfigFilePath: configFile, Daemon: false, Elevate: true),
+            ct
+        );
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.False(result.ElevationRequired);
+        Assert.Null(result.ElevatedPermissionHint);
     }
 
     [Fact]
@@ -212,6 +274,161 @@ public sealed class RunManagerTests : IDisposable
         Assert.False(File.Exists(_paths.GetRunStateFilePath()));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RunAsync_Foreground_Elevate_ValidatesElevationCredentials(bool allowInteractivePrompt)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string configFile = await CreateDummyConfigFileAsync(ct);
+        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.0", ct);
+        await _coreStore.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
+
+        var platform = new FakeProcessPlatform
+        {
+            ForegroundResult = new ForegroundRunResult(0, [], TimeSpan.FromMilliseconds(50)),
+        };
+        RunManager manager = CreateRunManager(platform);
+
+        RunResult result = await manager.RunAsync(
+            new RunRequest(
+                ConfigFilePath: configFile,
+                Daemon: false,
+                Elevate: true,
+                AllowInteractivePrompt: allowInteractivePrompt
+            ),
+            ct
+        );
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.True(platform.ValidatedElevation);
+        Assert.Equal(allowInteractivePrompt, platform.LastAllowInteractivePrompt);
+    }
+
+    [Fact]
+    public async Task RunAsync_Daemon_DetachedStartPidCapturedTimeout_ReadsLogTailForElevationRequired()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string configFile = await CreateDummyConfigFileAsync(ct);
+        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.0", ct);
+        await _coreStore.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
+
+        var platform = new FakeProcessPlatform
+        {
+            DetachedLogOutput = "FATAL[0000] configure tun: operation not permitted\n",
+            StartDetachedException = new DetachedProcessStartException("fast exit", pidCaptured: true),
+        };
+        RunManager manager = CreateRunManager(platform);
+
+        RunResult result = await manager.RunAsync(
+            new RunRequest(ConfigFilePath: configFile, Daemon: true, Elevate: false),
+            ct
+        );
+
+        Assert.True(result.Daemon);
+        Assert.Equal(1, result.ExitCode);
+        Assert.True(result.ElevationRequired);
+        Assert.NotNull(result.TailLines);
+        Assert.Contains(result.TailLines, static line => line.Contains("operation not permitted", StringComparison.Ordinal));
+        Assert.False(File.Exists(_paths.GetRunStateFilePath()));
+    }
+
+    [Fact]
+    public async Task RunAsync_Daemon_DetachedStartPidTimeoutWithoutLogs_Rethrows()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string configFile = await CreateDummyConfigFileAsync(ct);
+        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.0", ct);
+        await _coreStore.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
+
+        var platform = new FakeProcessPlatform
+        {
+            StartDetachedException = new DetachedProcessStartException("pidfile timeout", pidCaptured: false),
+        };
+        RunManager manager = CreateRunManager(platform);
+
+        await Assert.ThrowsAsync<DetachedProcessStartException>(
+            () => manager.RunAsync(new RunRequest(ConfigFilePath: configFile, Daemon: true, Elevate: false), ct)
+        );
+    }
+
+    [Fact]
+    public async Task RunAsync_Elevate_ChecksOnlyUserWritableFilesInStateDir()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string configFile = await CreateDummyConfigFileAsync(ct);
+
+        var platform = new FakeProcessPlatform { RejectStateDirWritable = true };
+        RunManager manager = CreateRunManager(platform);
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(
+            () => manager.RunAsync(new RunRequest(ConfigFilePath: configFile, Elevate: false), ct)
+        );
+        Assert.Null(platform.LastUserWritableFilesOnly);
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(
+            () => manager.RunAsync(new RunRequest(ConfigFilePath: configFile, Elevate: true), ct)
+        );
+        Assert.NotNull(platform.LastUserWritableFilesOnly);
+        Assert.Contains(_paths.GetRunLockFilePath(), platform.LastUserWritableFilesOnly);
+        Assert.Contains(_paths.GetRunStateFilePath(), platform.LastUserWritableFilesOnly);
+        Assert.Contains(_paths.GetRunLogFilePath(), platform.LastUserWritableFilesOnly);
+        Assert.Contains($"{_paths.GetRunLogFilePath()}.1", platform.LastUserWritableFilesOnly);
+    }
+
+    [Fact]
+    public async Task RunAsync_WhenAlreadyRunningAndElevate_ThrowsBeforeValidatingElevationCredentials()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string configFile = await CreateDummyConfigFileAsync(ct);
+        await StoreHelper.SaveJsonAsync(
+            _paths.GetRunStateFilePath(),
+            new RunStateDto
+            {
+                SchemaVersion = 1,
+                Pid = 9001,
+                StartTimeTicks = 777,
+                ConfigPath = configFile,
+                StartedAtUtc = DateTimeOffset.UtcNow,
+            },
+            SheathJsonContext.Default.RunStateDto,
+            ct: ct
+        );
+
+        var platform = new FakeProcessPlatform { ProbeResult = (777, 1024) };
+        RunManager manager = CreateRunManager(platform);
+
+        await Assert.ThrowsAsync<RuntimeAlreadyRunningException>(
+            () => manager.RunAsync(new RunRequest(ConfigFilePath: configFile, Daemon: true, Elevate: true), ct)
+        );
+        Assert.False(platform.ValidatedElevation);
+    }
+
+    [Fact]
+    public async Task RunAsync_Daemon_Elevate_ValidatesCredentialsBeforeAcquiringFileLock()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string configFile = await CreateDummyConfigFileAsync(ct);
+        var platform = new FakeProcessPlatform
+        {
+            ValidationException = new UnauthorizedAccessException("sudo failed"),
+        };
+        RunManager manager = CreateRunManager(platform);
+
+        await using (await FileLock.AcquireAsync(_paths.GetRunLockFilePath(), ct: ct))
+        {
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(
+                () => manager.RunAsync(
+                    new RunRequest(ConfigFilePath: configFile, Daemon: true, Elevate: true, AllowInteractivePrompt: true),
+                    ct
+                )
+            );
+        }
+
+        Assert.True(platform.ValidatedElevation);
+        Assert.True(platform.LastAllowInteractivePrompt);
+    }
+
     private RunManager CreateRunManager(IProcessPlatform platform)
     {
         var processRunner = new NoOpProcessRunner();
@@ -274,9 +491,13 @@ public sealed class RunManagerTests : IDisposable
         public bool RejectSudoInvocation { get; set; }
         public bool RejectStateDirWritable { get; set; }
         public bool ValidatedElevation { get; private set; }
+        public bool? LastAllowInteractivePrompt { get; private set; }
+        public Exception? ValidationException { get; set; }
+        public IReadOnlyList<string>? LastUserWritableFilesOnly { get; private set; }
         public (long StartTimeTicks, long RssBytes)? ProbeResult { get; set; }
         public ForegroundRunResult ForegroundResult { get; set; } = new(0, [], TimeSpan.Zero);
         public DetachedStartResult StartDetachedResult { get; set; } = new(1234, 5678);
+        public Exception? StartDetachedException { get; set; }
         public string? DetachedLogOutput { get; set; }
 
         public bool IsSudoInvocation() => RejectSudoInvocation;
@@ -289,8 +510,9 @@ public sealed class RunManagerTests : IDisposable
             }
         }
 
-        public void EnsureStateDirectoryWritable(string stateDir)
+        public void EnsureStateDirectoryWritable(string stateDir, IReadOnlyList<string>? userWritableFilesOnly = null)
         {
+            LastUserWritableFilesOnly = userWritableFilesOnly;
             if (RejectStateDirWritable)
             {
                 throw new UnauthorizedAccessException("state dir unwritable");
@@ -299,9 +521,15 @@ public sealed class RunManagerTests : IDisposable
 
         public (long StartTimeTicks, long RssBytes)? ProbeProcess(int pid) => ProbeResult;
 
-        public Task ValidateElevationCredentialsAsync(CancellationToken ct = default)
+        public Task ValidateElevationCredentialsAsync(bool allowInteractivePrompt, CancellationToken ct = default)
         {
             ValidatedElevation = true;
+            LastAllowInteractivePrompt = allowInteractivePrompt;
+            if (ValidationException is not null)
+            {
+                throw ValidationException;
+            }
+
             return Task.CompletedTask;
         }
 
@@ -327,6 +555,11 @@ public sealed class RunManagerTests : IDisposable
                 await File.WriteAllTextAsync(logFilePath, DetachedLogOutput, ct);
             }
 
+            if (StartDetachedException is not null)
+            {
+                throw StartDetachedException;
+            }
+
             return StartDetachedResult;
         }
 
@@ -334,8 +567,11 @@ public sealed class RunManagerTests : IDisposable
             int pid,
             bool forceKill,
             bool elevated,
+            bool allowInteractivePrompt = false,
             CancellationToken ct = default
         ) => Task.FromResult(true);
+
+        public bool RequiresPrivilegedSignal(int pid) => false;
 
         public bool MatchesPermissionDeniedSignature(IReadOnlyList<string> lines) =>
             lines.Any(static line =>

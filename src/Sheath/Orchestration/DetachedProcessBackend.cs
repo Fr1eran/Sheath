@@ -91,6 +91,7 @@ internal sealed class DetachedProcessBackend(
     public async Task<RuntimeStopResult> StopAsync(
         TimeSpan? timeout = null,
         bool force = false,
+        bool allowInteractivePrompt = false,
         CancellationToken ct = default
     )
     {
@@ -100,9 +101,19 @@ internal sealed class DetachedProcessBackend(
             throw new ArgumentOutOfRangeException(nameof(timeout), timeout, "Timeout cannot be negative.");
         }
 
+        string statePath = paths.GetRunStateFilePath(coreId);
+        (bool preExists, RunStateDto? preState) = await TryReadRunStateAsync(statePath, ct);
+        if (preExists
+            && IsValidRunState(preState)
+            && IsProcessMatching(preState.Pid, preState.StartTimeTicks)
+            && preState.Elevated
+            && processPlatform.RequiresPrivilegedSignal(preState.Pid))
+        {
+            await processPlatform.ValidateElevationCredentialsAsync(allowInteractivePrompt, ct);
+        }
+
         await using FileLock _ = await FileLock.AcquireAsync(paths.GetRunLockFilePath(coreId), ct: ct);
 
-        string statePath = paths.GetRunStateFilePath(coreId);
         (bool exists, RunStateDto? state) = await TryReadRunStateAsync(statePath, ct);
         if (!exists)
         {
@@ -131,6 +142,7 @@ internal sealed class DetachedProcessBackend(
                 state.Pid,
                 forceKill: true,
                 state.Elevated,
+                allowInteractivePrompt,
                 ct
             );
 
@@ -156,6 +168,7 @@ internal sealed class DetachedProcessBackend(
             state.Pid,
             forceKill: false,
             state.Elevated,
+            allowInteractivePrompt,
             ct
         );
 
@@ -184,6 +197,7 @@ internal sealed class DetachedProcessBackend(
             state.Pid,
             forceKill: true,
             state.Elevated,
+            allowInteractivePrompt,
             ct
         );
 

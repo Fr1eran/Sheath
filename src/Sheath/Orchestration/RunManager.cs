@@ -16,7 +16,8 @@ internal sealed record RunRequest(
     string? WorkingDirectory = null,
     string? ProfileName = null,
     bool Daemon = false,
-    bool Elevate = false
+    bool Elevate = false,
+    bool AllowInteractivePrompt = false
 );
 
 internal sealed record RunResult(
@@ -30,7 +31,8 @@ internal sealed record RunResult(
     string? LogPath = null,
     string? AppliedPendingVersion = null,
     string? PendingWarning = null,
-    IReadOnlyList<string>? TailLines = null
+    IReadOnlyList<string>? TailLines = null,
+    string? ElevatedPermissionHint = null
 );
 
 internal sealed class RunManager(
@@ -47,6 +49,8 @@ internal sealed class RunManager(
 {
     private const long MaxLogFileBytes = 5L * 1024 * 1024;
     private const int DetachedFastExitTailLines = 32;
+    internal const string MinimalCapabilitiesPermissionHint =
+        "sing-box already ran with minimal elevated capabilities (net_admin, net_bind_service, sys_ptrace, dac_read_search) and --no-new-privs. Remaining permission errors may be due to unsupported capabilities or read-only or root-owned paths.";
 
     private const UnixFileMode StateDirMode =
         UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
@@ -68,7 +72,16 @@ internal sealed class RunManager(
         processPlatform.EnsureNotSudoInvocation();
 
         string stateDir = paths.GetCoreStateDir(coreId);
-        processPlatform.EnsureStateDirectoryWritable(stateDir);
+        string logPath = paths.GetRunLogFilePath(coreId);
+        IReadOnlyList<string>? userWritableFilesOnly = request.Elevate
+            ? [
+                paths.GetRunLockFilePath(coreId),
+                paths.GetRunStateFilePath(coreId),
+                logPath,
+                $"{logPath}.1",
+            ]
+            : null;
+        processPlatform.EnsureStateDirectoryWritable(stateDir, userWritableFilesOnly);
 
         ResolvedConfig config = await configResolver.ResolveAsync(
             request.ConfigFilePath,
@@ -87,8 +100,18 @@ internal sealed class RunManager(
             throw new DirectoryNotFoundException($"Working directory does not exist: '{workingDirectory}'.");
         }
 
+        if (request.Elevate)
+        {
+            RuntimeStatusSnapshot preProbe = await runtimeBackend.ProbeAsync(ct);
+            if (preProbe.IsRunning)
+            {
+                throw new RuntimeAlreadyRunningException(preProbe.Pid!.Value);
+            }
+
+            await processPlatform.ValidateElevationCredentialsAsync(request.AllowInteractivePrompt, ct);
+        }
+
         CoreExecutionPreparationResult preparation;
-        string logPath = paths.GetRunLogFilePath(coreId);
 
         await using (FileLock _ = await FileLock.AcquireAsync(paths.GetRunLockFilePath(coreId), ct: ct))
         {
@@ -110,27 +133,49 @@ internal sealed class RunManager(
             {
                 PrepareRunLogFile(logPath);
 
-                if (request.Elevate)
-                {
-                    await processPlatform.ValidateElevationCredentialsAsync(ct);
-                }
-
                 string[] daemonArgs = BuildSingBoxRunArguments(config, workingDirectory);
-                DetachedStartResult started = await processPlatform.StartDetachedAsync(
-                    preparation.CoreBinary.BinaryPath,
-                    daemonArgs,
-                    workingDirectory,
-                    logPath,
-                    request.Elevate,
-                    ct
-                );
-
-                if (_startupProbeDelay > TimeSpan.Zero)
+                DetachedStartResult started;
+                (long StartTimeTicks, long RssBytes)? probe;
+                try
                 {
-                    await Task.Delay(_startupProbeDelay, ct);
+                    started = await processPlatform.StartDetachedAsync(
+                        preparation.CoreBinary.BinaryPath,
+                        daemonArgs,
+                        workingDirectory,
+                        logPath,
+                        request.Elevate,
+                        ct
+                    );
+
+                    if (_startupProbeDelay > TimeSpan.Zero)
+                    {
+                        await Task.Delay(_startupProbeDelay, ct);
+                    }
+
+                    probe = processPlatform.ProbeProcess(started.Pid);
+                }
+                catch (DetachedProcessStartException ex)
+                {
+                    IReadOnlyList<string> tailLines = await DetachedProcessBackend.ReadTailLinesAsync(
+                        logPath,
+                        DetachedFastExitTailLines,
+                        ct
+                    );
+                    if (!ex.PidCaptured && tailLines.Count == 0)
+                    {
+                        throw;
+                    }
+
+                    return BuildDaemonFastExitResult(
+                        config,
+                        workingDirectory,
+                        logPath,
+                        preparation,
+                        request.Elevate,
+                        tailLines
+                    );
                 }
 
-                (long StartTimeTicks, long RssBytes)? probe = processPlatform.ProbeProcess(started.Pid);
                 if (probe is null || probe.Value.StartTimeTicks != started.StartTimeTicks)
                 {
                     IReadOnlyList<string> tailLines = await DetachedProcessBackend.ReadTailLinesAsync(
@@ -138,20 +183,13 @@ internal sealed class RunManager(
                         DetachedFastExitTailLines,
                         ct
                     );
-                    bool elevationRequired =
-                        !request.Elevate && processPlatform.MatchesPermissionDeniedSignature(tailLines);
-
-                    return new RunResult(
-                        Daemon: true,
-                        ExitCode: 1,
-                        ElevationRequired: elevationRequired,
-                        ConfigPath: config.Path,
-                        IsDirectory: config.IsDirectory,
-                        WorkingDirectory: workingDirectory,
-                        LogPath: logPath,
-                        AppliedPendingVersion: preparation.AppliedPendingVersion,
-                        PendingWarning: preparation.PendingWarning,
-                        TailLines: tailLines
+                    return BuildDaemonFastExitResult(
+                        config,
+                        workingDirectory,
+                        logPath,
+                        preparation,
+                        request.Elevate,
+                        tailLines
                     );
                 }
 
@@ -202,11 +240,19 @@ internal sealed class RunManager(
             ct
         );
 
-        bool fgElevationRequired =
+        bool matchesPermissionDenied =
             fg.ExitCode != 0
-            && !request.Elevate
-            && fg.Elapsed < _fastExitThreshold
             && processPlatform.MatchesPermissionDeniedSignature(fg.TailLines);
+
+        bool fgElevationRequired =
+            !request.Elevate
+            && fg.Elapsed < _fastExitThreshold
+            && matchesPermissionDenied;
+
+        string? elevatedPermissionHint =
+            request.Elevate && matchesPermissionDenied
+                ? MinimalCapabilitiesPermissionHint
+                : null;
 
         return new RunResult(
             Daemon: false,
@@ -217,7 +263,38 @@ internal sealed class RunManager(
             WorkingDirectory: workingDirectory,
             AppliedPendingVersion: preparation.AppliedPendingVersion,
             PendingWarning: preparation.PendingWarning,
-            TailLines: fg.TailLines
+            TailLines: fg.TailLines,
+            ElevatedPermissionHint: elevatedPermissionHint
+        );
+    }
+
+    private RunResult BuildDaemonFastExitResult(
+        ResolvedConfig config,
+        string workingDirectory,
+        string logPath,
+        CoreExecutionPreparationResult preparation,
+        bool elevated,
+        IReadOnlyList<string> tailLines
+    )
+    {
+        bool matchesPermissionDenied = processPlatform.MatchesPermissionDeniedSignature(tailLines);
+        bool elevationRequired = !elevated && matchesPermissionDenied;
+        string? elevatedPermissionHint = elevated && matchesPermissionDenied
+            ? MinimalCapabilitiesPermissionHint
+            : null;
+
+        return new RunResult(
+            Daemon: true,
+            ExitCode: 1,
+            ElevationRequired: elevationRequired,
+            ConfigPath: config.Path,
+            IsDirectory: config.IsDirectory,
+            WorkingDirectory: workingDirectory,
+            LogPath: logPath,
+            AppliedPendingVersion: preparation.AppliedPendingVersion,
+            PendingWarning: preparation.PendingWarning,
+            TailLines: tailLines,
+            ElevatedPermissionHint: elevatedPermissionHint
         );
     }
 

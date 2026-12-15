@@ -9,11 +9,13 @@ internal sealed class WindowsProcessPlatform : IProcessPlatform
 
     public void EnsureNotSudoInvocation() => throw NotImplemented();
 
-    public void EnsureStateDirectoryWritable(string stateDir) => throw NotImplemented();
+    public void EnsureStateDirectoryWritable(string stateDir, IReadOnlyList<string>? userWritableFilesOnly = null) =>
+        throw NotImplemented();
 
     public (long StartTimeTicks, long RssBytes)? ProbeProcess(int pid) => throw NotImplemented();
 
-    public Task ValidateElevationCredentialsAsync(CancellationToken ct = default) => throw NotImplemented();
+    public Task ValidateElevationCredentialsAsync(bool allowInteractivePrompt, CancellationToken ct = default) =>
+        throw NotImplemented();
 
     public Task<ForegroundRunResult> RunForegroundAsync(
         string executablePath,
@@ -36,8 +38,11 @@ internal sealed class WindowsProcessPlatform : IProcessPlatform
         int pid,
         bool forceKill,
         bool elevated,
+        bool allowInteractivePrompt = false,
         CancellationToken ct = default
     ) => throw NotImplemented();
+
+    public bool RequiresPrivilegedSignal(int pid) => throw NotImplemented();
 
     public bool MatchesPermissionDeniedSignature(IReadOnlyList<string> lines) => throw NotImplemented();
 }

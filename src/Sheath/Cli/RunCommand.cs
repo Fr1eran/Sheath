@@ -60,7 +60,8 @@ internal static class RunCommand
                 WorkingDirectory: workingDir,
                 ProfileName: profileName,
                 Daemon: daemon,
-                Elevate: elevate);
+                Elevate: elevate,
+                AllowInteractivePrompt: runtime.Output.CanPrompt);
 
             RunResult result;
             try
@@ -103,8 +104,16 @@ internal static class RunCommand
                     return ExitCodes.PermissionDenied;
                 }
 
+                string? firstAppliedPending = result.AppliedPendingVersion;
+                string? firstPendingWarning = result.PendingWarning;
+
                 request = request with { Elevate = true };
                 result = await manager.RunAsync(request, ct);
+                result = result with
+                {
+                    AppliedPendingVersion = result.AppliedPendingVersion ?? firstAppliedPending,
+                    PendingWarning = result.PendingWarning ?? firstPendingWarning,
+                };
             }
 
             if (!string.IsNullOrWhiteSpace(result.AppliedPendingVersion))
@@ -119,6 +128,11 @@ internal static class RunCommand
 
             if (!result.Daemon)
             {
+                if (!string.IsNullOrWhiteSpace(result.ElevatedPermissionHint))
+                {
+                    runtime.Output.WriteWarning(result.ElevatedPermissionHint);
+                }
+
                 return result.ExitCode;
             }
 
@@ -134,6 +148,11 @@ internal static class RunCommand
                     {
                         runtime.Output.WriteErrorRawLine(line);
                     }
+                }
+
+                if (!string.IsNullOrWhiteSpace(result.ElevatedPermissionHint))
+                {
+                    runtime.Output.WriteWarning(result.ElevatedPermissionHint);
                 }
 
                 return result.ExitCode;

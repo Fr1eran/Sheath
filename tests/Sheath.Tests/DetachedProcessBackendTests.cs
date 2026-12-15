@@ -157,7 +157,7 @@ public sealed class DetachedProcessBackendTests : IDisposable
             pollInterval: TimeSpan.FromMilliseconds(5)
         );
 
-        RuntimeStopResult result = await backend.StopAsync(TimeSpan.FromSeconds(1), force: false, ct);
+        RuntimeStopResult result = await backend.StopAsync(TimeSpan.FromSeconds(1), force: false, ct: ct);
 
         Assert.Equal(RuntimeStopOutcome.Stopped, result.Outcome);
         Assert.False(result.ForcedKill);
@@ -192,7 +192,7 @@ public sealed class DetachedProcessBackendTests : IDisposable
             pollInterval: TimeSpan.FromMilliseconds(5)
         );
 
-        RuntimeStopResult result = await backend.StopAsync(TimeSpan.FromMilliseconds(25), force: false, ct);
+        RuntimeStopResult result = await backend.StopAsync(TimeSpan.FromMilliseconds(25), force: false, ct: ct);
 
         Assert.Equal(RuntimeStopOutcome.Stopped, result.Outcome);
         Assert.True(result.ForcedKill);
@@ -227,7 +227,7 @@ public sealed class DetachedProcessBackendTests : IDisposable
             pollInterval: TimeSpan.FromMilliseconds(5)
         );
 
-        RuntimeStopResult result = await backend.StopAsync(TimeSpan.FromSeconds(1), force: true, ct);
+        RuntimeStopResult result = await backend.StopAsync(TimeSpan.FromSeconds(1), force: true, ct: ct);
 
         Assert.Equal(RuntimeStopOutcome.Stopped, result.Outcome);
         Assert.True(result.ForcedKill);
@@ -263,6 +263,81 @@ public sealed class DetachedProcessBackendTests : IDisposable
         Assert.True(result.StaleStateCleaned);
         Assert.Empty(platform.SentSignals);
         Assert.False(File.Exists(_paths.GetRunStateFilePath()));
+    }
+
+    [Fact]
+    public async Task StopAsync_ElevatedProcess_ValidatesCredentialsBeforeFileLockAndForwardsAllowInteractivePrompt()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await WriteRunStateAsync(
+            new RunStateDto
+            {
+                SchemaVersion = 1,
+                Pid = 4321,
+                StartTimeTicks = 888,
+                Elevated = true,
+                StartedAtUtc = DateTimeOffset.UtcNow,
+            },
+            ct
+        );
+
+        var platform = new FakeProcessPlatform
+        {
+            ProbeResult = (888, 1024),
+            ValidationException = new UnauthorizedAccessException("sudo validation failed"),
+        };
+        var backend = new DetachedProcessBackend(_paths, platform);
+
+        // Hold FileLock externally; credential validation must fail immediately before trying to acquire FileLock.
+        await using (await FileLock.AcquireAsync(_paths.GetRunLockFilePath(), ct: ct))
+        {
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(
+                () => backend.StopAsync(allowInteractivePrompt: true, ct: ct)
+            );
+        }
+
+        Assert.Equal([true], platform.ValidatedElevationCalls);
+
+        platform.ValidationException = null;
+        platform.OnSignal = (_, _, _) => true;
+        RuntimeStopResult stopped = await backend.StopAsync(allowInteractivePrompt: false, ct: ct);
+
+        Assert.Equal(RuntimeStopOutcome.Stopped, stopped.Outcome);
+        Assert.Equal([true, false], platform.ValidatedElevationCalls);
+        Assert.Equal([(4321, false, true, false)], platform.SentSignalsWithPrompt);
+    }
+
+    [Fact]
+    public async Task StopAsync_ElevatedSameUidProcess_SkipsPreLockElevationValidation()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await WriteRunStateAsync(
+            new RunStateDto
+            {
+                SchemaVersion = 1,
+                Pid = 4322,
+                StartTimeTicks = 889,
+                Elevated = true,
+                StartedAtUtc = DateTimeOffset.UtcNow,
+            },
+            ct
+        );
+
+        var platform = new FakeProcessPlatform
+        {
+            ProbeResult = (889, 1024),
+            RequiresPrivilegedSignalResult = false,
+            ValidationException = new UnauthorizedAccessException("should not validate sudo for same-uid process"),
+            OnSignal = (_, _, _) => true,
+        };
+        var backend = new DetachedProcessBackend(_paths, platform);
+
+        RuntimeStopResult stopped = await backend.StopAsync(allowInteractivePrompt: false, ct: ct);
+
+        Assert.Equal(RuntimeStopOutcome.Stopped, stopped.Outcome);
+        Assert.Empty(platform.ValidatedElevationCalls);
+        Assert.Equal([4322], platform.RequiresPrivilegedSignalCalls);
+        Assert.Equal([(4322, false, true, false)], platform.SentSignalsWithPrompt);
     }
 
     [Fact]
@@ -334,13 +409,27 @@ public sealed class DetachedProcessBackendTests : IDisposable
     {
         public (long StartTimeTicks, long RssBytes)? ProbeResult { get; set; }
         public Func<int, bool, bool, bool>? OnSignal { get; set; }
+        public Exception? ValidationException { get; set; }
+        public bool RequiresPrivilegedSignalResult { get; set; } = true;
         public List<(int Pid, bool ForceKill, bool Elevated)> SentSignals { get; } = [];
+        public List<(int Pid, bool ForceKill, bool Elevated, bool AllowInteractivePrompt)> SentSignalsWithPrompt { get; } = [];
+        public List<bool> ValidatedElevationCalls { get; } = [];
+        public List<int> RequiresPrivilegedSignalCalls { get; } = [];
 
         public bool IsSudoInvocation() => false;
         public void EnsureNotSudoInvocation() { }
-        public void EnsureStateDirectoryWritable(string stateDir) { }
+        public void EnsureStateDirectoryWritable(string stateDir, IReadOnlyList<string>? userWritableFilesOnly = null) { }
         public (long StartTimeTicks, long RssBytes)? ProbeProcess(int pid) => ProbeResult;
-        public Task ValidateElevationCredentialsAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public Task ValidateElevationCredentialsAsync(bool allowInteractivePrompt, CancellationToken ct = default)
+        {
+            ValidatedElevationCalls.Add(allowInteractivePrompt);
+            if (ValidationException is not null)
+            {
+                throw ValidationException;
+            }
+
+            return Task.CompletedTask;
+        }
 
         public Task<ForegroundRunResult> RunForegroundAsync(
             string executablePath,
@@ -363,16 +452,24 @@ public sealed class DetachedProcessBackendTests : IDisposable
             int pid,
             bool forceKill,
             bool elevated,
+            bool allowInteractivePrompt = false,
             CancellationToken ct = default
         )
         {
             SentSignals.Add((pid, forceKill, elevated));
+            SentSignalsWithPrompt.Add((pid, forceKill, elevated, allowInteractivePrompt));
             if (OnSignal?.Invoke(pid, forceKill, elevated) == true)
             {
                 ProbeResult = null;
             }
 
             return Task.FromResult(true);
+        }
+
+        public bool RequiresPrivilegedSignal(int pid)
+        {
+            RequiresPrivilegedSignalCalls.Add(pid);
+            return RequiresPrivilegedSignalResult;
         }
 
         public bool MatchesPermissionDeniedSignature(IReadOnlyList<string> lines) => false;

@@ -53,6 +53,7 @@ internal interface IRuntimeBackend
     Task<RuntimeStopResult> StopAsync(
         TimeSpan? timeout = null,
         bool force = false,
+        bool allowInteractivePrompt = false,
         CancellationToken ct = default
     );
 
