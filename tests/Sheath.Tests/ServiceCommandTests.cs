@@ -19,8 +19,8 @@ public sealed class ServiceCommandTests : IDisposable
             systemScopeLibDir: Path.Combine(_tempRoot, "sys-lib"),
             systemSystemdUnitPath: Path.Combine(_tempRoot, "etc-systemd", "sheath.service"),
             systemDefaultStateDir: Path.Combine(_tempRoot, "var-lib-sheath"),
-            userSystemdUnitPath: Path.Combine(_tempRoot, "user-systemd", "sheath.service"),
-            systemScopeLibexecDir: Path.Combine(_tempRoot, "sys-libexec")
+            systemScopeLibexecDir: Path.Combine(_tempRoot, "sys-libexec"),
+            systemConfigDir: Path.Combine(_tempRoot, "etc-sheath", "config")
         );
     }
 
@@ -66,7 +66,6 @@ public sealed class ServiceCommandTests : IDisposable
     [Theory]
     [InlineData("service", "install")]
     [InlineData("service", "install", "-c", "a.json", "-C", "dir")]
-    [InlineData("service", "install", "-c", "a.json", "--scope", "invalid")]
     [InlineData("service", "start", "--timeout", "0")]
     [InlineData("service", "logs", "-n", "0")]
     public async Task ServiceCommands_InvalidArguments_ReturnExitCode2(params string[] args)
@@ -81,6 +80,18 @@ public sealed class ServiceCommandTests : IDisposable
     }
 
     [Fact]
+    public async Task ServiceCommands_RemovedScopeOption_IsRejectedWithExitCode2()
+    {
+        (int exitCode, _, string stderr) = await InvokeAsync(
+            ["service", "install", "-c", "a.json", "--scope", "system"],
+            new FakeServicePlatform()
+        );
+
+        Assert.Equal(ExitCodes.InvalidArguments, exitCode);
+        Assert.Contains("--scope", stderr, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task ServiceInstall_PreflightFailureReturnsExit3_AndSuccessPrintsSummaryAndWarnings()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -90,31 +101,30 @@ public sealed class ServiceCommandTests : IDisposable
 
         var platform = new FakeServicePlatform();
         (int failCode, _, string failErr) = await InvokeAsync(
-            ["service", "install", "-c", configPath, "--scope", "user"],
+            ["service", "install", "-c", configPath],
             platform,
             runner: new FakeProcessRunner(new ProcessResult(1, string.Empty, "syntax error"))
         );
         Assert.Equal(ExitCodes.ConfigCheckFailed, failCode);
         Assert.Contains("Configuration check failed", failErr, StringComparison.Ordinal);
 
-        platform.InstallWarnings = ["User lingering is disabled (Linger=no)."];
+        platform.InstallWarnings = ["SELinux permissive warning"];
         (int okCode, string okOut, string okErr) = await InvokeAsync(
-            ["service", "install", "-c", configPath, "--scope", "user", "--no-enable"],
+            ["service", "install", "-c", configPath, "--no-enable"],
             platform
         );
 
         Assert.Equal(ExitCodes.Success, okCode);
-        Assert.Contains("OK: Installed user service", okOut, StringComparison.Ordinal);
+        Assert.Contains("OK: Installed system service", okOut, StringComparison.Ordinal);
         Assert.Contains("Enabled: no", okOut, StringComparison.Ordinal);
-        Assert.Contains("WARN: User lingering is disabled", okErr, StringComparison.Ordinal);
+        Assert.Contains("WARN: SELinux permissive warning", okErr, StringComparison.Ordinal);
     }
 
     [Fact]
     public async Task ServiceRemove_RequiresYesWhenNonInteractive_AndDeletesWhenConfirmed()
     {
-        CancellationToken ct = TestContext.Current.CancellationToken;
         var platform = new FakeServicePlatform();
-        platform.SetInstalled(ServiceScope.User, true);
+        platform.SetInstalled(true);
 
         (int noYesCode, _, string noYesErr) = await InvokeAsync(
             ["service", "remove"],
@@ -123,7 +133,7 @@ public sealed class ServiceCommandTests : IDisposable
         );
         Assert.Equal(ExitCodes.InvalidArguments, noYesCode);
         Assert.Contains("--yes", noYesErr, StringComparison.Ordinal);
-        Assert.True(platform.IsUnitInstalled(ServiceScope.User));
+        Assert.True(platform.IsUnitInstalled());
 
         (int yesCode, string yesOut, _) = await InvokeAsync(
             ["service", "remove", "-y"],
@@ -131,8 +141,8 @@ public sealed class ServiceCommandTests : IDisposable
             isInputRedirected: true
         );
         Assert.Equal(ExitCodes.Success, yesCode);
-        Assert.Contains("OK: Removed user service", yesOut, StringComparison.Ordinal);
-        Assert.False(platform.IsUnitInstalled(ServiceScope.User));
+        Assert.Contains("OK: Removed system service", yesOut, StringComparison.Ordinal);
+        Assert.False(platform.IsUnitInstalled());
 
         (int missingCode, _, _) = await InvokeAsync(
             ["service", "remove", "-y"],
@@ -152,11 +162,10 @@ public sealed class ServiceCommandTests : IDisposable
         await File.WriteAllTextAsync(configPath, "{}", ct);
 
         var platform = new FakeServicePlatform();
-        platform.SetInstalled(ServiceScope.System, true);
+        platform.SetInstalled(true);
         await new ServiceManifestStore(_paths).SaveAsync(
             new ServiceManifestDto
             {
-                Scope = ServiceScope.System,
                 CoreVersion = "1.14.5",
                 CoreSha256 = oldSha,
                 CoreBinaryPath = oldBin,
@@ -175,7 +184,7 @@ public sealed class ServiceCommandTests : IDisposable
         Assert.Equal(ExitCodes.Success, startCode);
         Assert.Contains("OK: Triggered start for system service.", startOut, StringComparison.Ordinal);
         Assert.Contains("WARN: Core drift detected", startErr, StringComparison.Ordinal);
-        Assert.Contains("start:System:12:True", platform.Calls);
+        Assert.Contains("start:12:True", platform.Calls);
 
         (int restartCode, string restartOut, string restartErr) = await InvokeAsync(
             ["service", "restart", "--timeout", "20"],
@@ -184,7 +193,7 @@ public sealed class ServiceCommandTests : IDisposable
         Assert.Equal(ExitCodes.Success, restartCode);
         Assert.Contains("OK: Restarted system service.", restartOut, StringComparison.Ordinal);
         Assert.Contains("WARN: Core drift detected", restartErr, StringComparison.Ordinal);
-        Assert.Contains("restart:System:20:False", platform.Calls);
+        Assert.Contains("restart:20:False", platform.Calls);
 
         (int stopCode, string stopOut, _) = await InvokeAsync(
             ["service", "stop", "--timeout", "10", "--no-wait", "--force"],
@@ -192,11 +201,11 @@ public sealed class ServiceCommandTests : IDisposable
         );
         Assert.Equal(ExitCodes.Success, stopCode);
         Assert.Contains("OK: Triggered stop for system service.", stopOut, StringComparison.Ordinal);
-        Assert.Contains("stop:System:10:True:True", platform.Calls);
+        Assert.Contains("stop:10:True:True", platform.Calls);
     }
 
     [Fact]
-    public async Task ServiceStatus_DefaultAndVerboseModes_RenderOutputAndDriftWarning()
+    public async Task ServiceStatus_DefaultAndVerboseModes_RenderOutputRestartsAndWarnings()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         (string oldBin, string oldSha) = await ServiceManagerTests.SeedManagedCoreAsync(_paths, "1.14.5", ct);
@@ -204,18 +213,17 @@ public sealed class ServiceCommandTests : IDisposable
         string configPath = Path.Combine(_tempRoot, "config.json");
         await File.WriteAllTextAsync(configPath, "{}", ct);
 
-        var platform = new FakeServicePlatform();
-        platform.SetInstalled(ServiceScope.User, true);
+        var platform = new FakeServicePlatform { RestartCount = 2 };
+        platform.SetInstalled(true);
         await new ServiceManifestStore(_paths).SaveAsync(
             new ServiceManifestDto
             {
-                Scope = ServiceScope.User,
                 CoreVersion = "1.14.5",
                 CoreSha256 = oldSha,
                 CoreBinaryPath = oldBin,
                 ConfigPath = configPath,
                 IsConfigDirectory = false,
-                WorkingDirectory = _paths.StateDir,
+                WorkingDirectory = _paths.SystemDefaultStateDir,
                 InstalledAtUtc = DateTimeOffset.UtcNow,
             },
             ct
@@ -226,8 +234,10 @@ public sealed class ServiceCommandTests : IDisposable
             platform
         );
         Assert.Equal(ExitCodes.Success, panelCode);
-        Assert.Contains("State  : active (running)", panelOut, StringComparison.Ordinal);
-        Assert.Contains("Core   : 1.14.5 (drift detected)", panelOut, StringComparison.Ordinal);
+        Assert.Contains("State   : active (running)", panelOut, StringComparison.Ordinal);
+        Assert.Contains("Restarts: 2", panelOut, StringComparison.Ordinal);
+        Assert.Contains("Core    : 1.14.5 (drift detected)", panelOut, StringComparison.Ordinal);
+        Assert.Contains("WARN: Service has restarted 2 time(s)", panelErr, StringComparison.Ordinal);
         Assert.Contains("WARN: Core drift detected", panelErr, StringComparison.Ordinal);
 
         (int treeCode, string treeOut, string treeErr) = await InvokeAsync(
@@ -235,10 +245,12 @@ public sealed class ServiceCommandTests : IDisposable
             platform
         );
         Assert.Equal(ExitCodes.Success, treeCode);
-        Assert.Contains("sheath.service (user)", treeOut, StringComparison.Ordinal);
+        Assert.Contains("sheath.service (system)", treeOut, StringComparison.Ordinal);
         Assert.Contains("Runtime", treeOut, StringComparison.Ordinal);
         Assert.Contains("ActiveState: active", treeOut, StringComparison.Ordinal);
+        Assert.Contains("Restarts: 2", treeOut, StringComparison.Ordinal);
         Assert.Contains("Drift: detected", treeOut, StringComparison.Ordinal);
+        Assert.Contains("WARN: Service has restarted 2 time(s)", treeErr, StringComparison.Ordinal);
         Assert.Contains("WARN: Core drift detected", treeErr, StringComparison.Ordinal);
     }
 
@@ -246,7 +258,7 @@ public sealed class ServiceCommandTests : IDisposable
     public async Task ServiceLogs_ForwardsFollowAndLinesAndExitCode()
     {
         var platform = new FakeServicePlatform { LogsExitCode = 0 };
-        platform.SetInstalled(ServiceScope.User, true);
+        platform.SetInstalled(true);
 
         (int code, _, _) = await InvokeAsync(
             ["service", "logs", "-f", "-n", "25"],
@@ -254,7 +266,7 @@ public sealed class ServiceCommandTests : IDisposable
         );
 
         Assert.Equal(ExitCodes.Success, code);
-        Assert.Contains("logs:User:True:25", platform.Calls);
+        Assert.Contains("logs:True:25", platform.Calls);
     }
 
     private async Task<(int ExitCode, string Stdout, string Stderr)> InvokeAsync(

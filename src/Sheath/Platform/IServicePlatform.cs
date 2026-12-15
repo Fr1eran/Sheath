@@ -1,9 +1,6 @@
-using Sheath.Core;
-
 namespace Sheath.Platform;
 
 internal sealed record ServiceInstallRequest(
-    ServiceScope Scope,
     string CoreBinaryPath,
     string ConfigPath,
     bool IsConfigDirectory,
@@ -14,42 +11,41 @@ internal sealed record ServiceInstallRequest(
 internal sealed record ServiceInstallOutcome(
     string UnitFilePath,
     string EffectiveBinaryPath,
+    string EffectiveConfigPath,
     string EffectiveStateDirectory,
     bool Enabled,
     IReadOnlyList<string> Warnings
 );
 
 internal sealed record ServiceStatusInfo(
-    ServiceScope Scope,
     bool IsInstalled,
     string LoadState,
     string ActiveState,
     string SubState,
     string UnitFileState,
     int? MainPid,
-    string? ActiveEnterTimestamp
+    string? ActiveEnterTimestamp,
+    int RestartCount = 0
 );
 
 internal interface IServicePlatform
 {
-    bool IsUnitInstalled(ServiceScope scope);
+    bool IsUnitInstalled();
 
     Task<ServiceInstallOutcome> InstallAsync(
         ServiceInstallRequest request,
         CancellationToken ct = default
     );
 
-    Task RemoveAsync(ServiceScope scope, CancellationToken ct = default);
+    Task RemoveAsync(CancellationToken ct = default);
 
     Task StartAsync(
-        ServiceScope scope,
         TimeSpan timeout,
         bool noWait,
         CancellationToken ct = default
     );
 
     Task StopAsync(
-        ServiceScope scope,
         TimeSpan timeout,
         bool noWait,
         bool force,
@@ -57,16 +53,14 @@ internal interface IServicePlatform
     );
 
     Task RestartAsync(
-        ServiceScope scope,
         TimeSpan timeout,
         bool noWait,
         CancellationToken ct = default
     );
 
-    Task<ServiceStatusInfo> GetStatusAsync(ServiceScope scope, CancellationToken ct = default);
+    Task<ServiceStatusInfo> GetStatusAsync(CancellationToken ct = default);
 
     Task<int> StreamLogsAsync(
-        ServiceScope scope,
         bool follow,
         int lines,
         CancellationToken ct = default

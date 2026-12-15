@@ -73,18 +73,13 @@ find_sheath_binary() {
         return 0
     fi
 
-    if command -v sheath >/dev/null 2>&1; then
-        command -v sheath
-        return 0
-    fi
-
-    if [ -n "${HOME:-}" ] && [ -x "${HOME}/.local/bin/sheath" ]; then
-        printf '%s\n' "${HOME}/.local/bin/sheath"
-        return 0
-    fi
-
     if [ -x "/usr/local/bin/sheath" ]; then
         printf '%s\n' "/usr/local/bin/sheath"
+        return 0
+    fi
+
+    if command -v sheath >/dev/null 2>&1; then
+        command -v sheath
         return 0
     fi
 
@@ -92,48 +87,27 @@ find_sheath_binary() {
 }
 
 remove_services() {
-    config_home="${XDG_CONFIG_HOME:-${HOME:-}/.config}"
-    user_unit="${config_home}/systemd/user/sheath.service"
     system_unit="/etc/systemd/system/sheath.service"
-
-    has_user_unit=0
-    has_system_unit=0
-    if { [ -n "${HOME:-}" ] || [ -n "${XDG_CONFIG_HOME:-}" ]; } && [ -f "$user_unit" ]; then
-        has_user_unit=1
-    fi
-    if [ -f "$system_unit" ]; then
-        has_system_unit=1
-    fi
-
-    if [ "$has_user_unit" -eq 0 ] && [ "$has_system_unit" -eq 0 ]; then
+    if [ ! -f "$system_unit" ]; then
         return 0
     fi
 
     sheath_bin="$(find_sheath_binary || true)"
     if [ -z "$sheath_bin" ]; then
-        die "Found installed sheath systemd service(s), but could not locate the 'sheath' binary to run 'sheath service remove'. Aborting before deleting anything to prevent orphaned systemd units and /usr/local/libexec/sheath/sing-box."
+        die "Found installed sheath systemd service (${system_unit}), but could not locate the 'sheath' binary to run 'sheath service remove'. Aborting before deleting anything to prevent orphaned systemd units and /usr/local/libexec/sheath/sing-box."
     fi
 
-    if [ "$has_user_unit" -eq 1 ]; then
-        log_info "Removing user systemd service (${user_unit})..."
-        if ! "$sheath_bin" service remove --scope user -y; then
-            die "Failed to remove user service. Aborting before deleting '${sheath_bin}' to prevent orphaned systemd units."
+    log_info "Removing system systemd service (${system_unit})..."
+    if [ "$(id -u)" -eq 0 ]; then
+        if ! "$sheath_bin" service remove -y; then
+            die "Failed to remove system service. Aborting before deleting '${sheath_bin}' to prevent orphaned systemd units and /usr/local/libexec/sheath/sing-box."
         fi
-    fi
-
-    if [ "$has_system_unit" -eq 1 ]; then
-        log_info "Removing system systemd service (${system_unit})..."
-        if [ "$(id -u)" -eq 0 ]; then
-            if ! "$sheath_bin" service remove --scope system -y; then
-                die "Failed to remove system service. Aborting before deleting '${sheath_bin}' to prevent orphaned systemd units and /usr/local/libexec/sheath/sing-box."
-            fi
-        else
-            if ! command -v sudo >/dev/null 2>&1; then
-                die "'sudo' is required to remove the system service (${system_unit}). Aborting before deleting '${sheath_bin}' to prevent orphaned systemd units and /usr/local/libexec/sheath/sing-box."
-            fi
-            if ! sudo "$sheath_bin" service remove --scope system -y; then
-                die "Failed to remove system service (sudo declined or command failed). Aborting before deleting '${sheath_bin}' to prevent orphaned systemd units and /usr/local/libexec/sheath/sing-box."
-            fi
+    else
+        if ! command -v sudo >/dev/null 2>&1; then
+            die "'sudo' is required to remove the system service (${system_unit}). Aborting before deleting '${sheath_bin}' to prevent orphaned systemd units and /usr/local/libexec/sheath/sing-box."
+        fi
+        if ! sudo "$sheath_bin" service remove -y; then
+            die "Failed to remove system service (sudo declined or command failed). Aborting before deleting '${sheath_bin}' to prevent orphaned systemd units and /usr/local/libexec/sheath/sing-box."
         fi
     fi
 }
@@ -165,11 +139,6 @@ remove_binaries() {
             removed_any=1
         fi
     else
-        if [ -n "${HOME:-}" ] && { [ -e "${HOME}/.local/bin/sheath" ] || [ -L "${HOME}/.local/bin/sheath" ]; }; then
-            remove_binary_file "${HOME}/.local/bin/sheath"
-            removed_any=1
-        fi
-
         if [ -e "/usr/local/bin/sheath" ] || [ -L "/usr/local/bin/sheath" ]; then
             remove_binary_file "/usr/local/bin/sheath"
             removed_any=1
@@ -191,6 +160,7 @@ handle_data_purge() {
     data_dir="${XDG_DATA_HOME:-${HOME:-}/.local/share}/sheath"
     config_dir="${XDG_CONFIG_HOME:-${HOME:-}/.config}/sheath"
     system_state_dir="/var/lib/sheath"
+    system_etc_dir="/etc/sheath"
 
     if [ "$PURGE" -eq 0 ] && [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
         printf 'Remove sheath data and configuration directories? [y/N] '
@@ -230,6 +200,17 @@ handle_data_purge() {
             fi
             log_info "Removed system state directory: ${system_state_dir}"
         fi
+
+        if [ -d "$system_etc_dir" ]; then
+            log_info "Removing system config directory (${system_etc_dir})..."
+            if [ "$(id -u)" -eq 0 ]; then
+                rm -rf "$system_etc_dir"
+            else
+                command -v sudo >/dev/null 2>&1 || die "Cannot remove '${system_etc_dir}' without 'sudo'."
+                sudo rm -rf "$system_etc_dir"
+            fi
+            log_info "Removed system config directory: ${system_etc_dir}"
+        fi
     else
         log_info "Preserved sheath data/config directories (pass --purge to remove):"
         if [ -n "${HOME:-}" ] || [ -n "${XDG_DATA_HOME:-}" ]; then
@@ -240,6 +221,9 @@ handle_data_purge() {
         fi
         if [ -d "$system_state_dir" ]; then
             log_info "  System: ${system_state_dir}"
+        fi
+        if [ -d "$system_etc_dir" ]; then
+            log_info "  Etc:    ${system_etc_dir}"
         fi
     fi
 

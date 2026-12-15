@@ -1,6 +1,5 @@
 using System.CommandLine;
 using System.Globalization;
-using Sheath.Core;
 using Sheath.Orchestration;
 
 namespace Sheath.Cli;
@@ -12,7 +11,7 @@ internal static class ServiceCommand
 
     public static Command Build(SheathRuntime runtime, Option<bool> yesOption)
     {
-        var serviceCommand = new Command("service", "Manage sheath sing-box system or user service")
+        var serviceCommand = new Command("service", "Manage sheath sing-box system service")
         {
             BuildInstallCommand(runtime),
             BuildRemoveCommand(runtime, yesOption),
@@ -40,10 +39,9 @@ internal static class ServiceCommand
         {
             Description = "Working directory for sing-box"
         };
-        Option<string?> scopeOption = CreateScopeOption();
         var noEnableOption = new Option<bool>("--no-enable")
         {
-            Description = "Do not enable automatic startup at boot/login"
+            Description = "Do not enable automatic startup at boot"
         };
 
         var command = new Command("install", "Install or update the sheath service unit")
@@ -51,7 +49,6 @@ internal static class ServiceCommand
             configFileOption,
             configDirOption,
             workingDirOption,
-            scopeOption,
             noEnableOption,
         };
 
@@ -60,7 +57,6 @@ internal static class ServiceCommand
             string? configFile = CliParsing.GetOptionalNonEmptyOption(parseResult, configFileOption);
             string? configDir = CliParsing.GetOptionalNonEmptyOption(parseResult, configDirOption);
             string? workingDir = CliParsing.GetOptionalNonEmptyOption(parseResult, workingDirOption);
-            ServiceScope? scope = ParseScope(CliParsing.GetOptionalNonEmptyOption(parseResult, scopeOption));
             bool noEnable = parseResult.GetValue(noEnableOption);
 
             ServiceManager manager = runtime.CreateServiceManager();
@@ -69,14 +65,12 @@ internal static class ServiceCommand
                     ConfigFilePath: configFile,
                     ConfigDirectoryPath: configDir,
                     WorkingDirectory: workingDir,
-                    Scope: scope,
                     NoEnable: noEnable
                 ),
                 ct
             );
 
-            string scopeName = ServiceManager.FormatScope(result.Scope);
-            runtime.Output.WriteSuccess($"Installed {scopeName} service ({result.Outcome.UnitFilePath}).");
+            runtime.Output.WriteSuccess($"Installed system service ({result.Outcome.UnitFilePath}).");
             runtime.Output.WriteInfo($"Binary : {result.Outcome.EffectiveBinaryPath}");
             runtime.Output.WriteInfo($"Config : {result.ConfigPath}");
             runtime.Output.WriteInfo($"State  : {result.Outcome.EffectiveStateDirectory}");
@@ -95,23 +89,17 @@ internal static class ServiceCommand
 
     private static Command BuildRemoveCommand(SheathRuntime runtime, Option<bool> yesOption)
     {
-        Option<string?> scopeOption = CreateScopeOption();
-        var command = new Command("remove", "Stop and remove the installed sheath service")
-        {
-            scopeOption,
-        };
+        var command = new Command("remove", "Stop and remove the installed sheath service");
 
         command.SetAction(async (parseResult, ct) =>
         {
-            ServiceScope? scope = ParseScope(CliParsing.GetOptionalNonEmptyOption(parseResult, scopeOption));
             bool assumeYes = parseResult.GetValue(yesOption);
 
             ServiceManager manager = runtime.CreateServiceManager();
-            ServiceScope targetScope = manager.ResolveExistingScope(scope);
-            string scopeName = ServiceManager.FormatScope(targetScope);
+            manager.EnsureInstalled();
 
             bool confirmed = await runtime.Output.PromptConfirmAsync(
-                $"Remove {scopeName} service?",
+                "Remove system service?",
                 assumeYes,
                 "Pass '--yes' ('-y') to confirm removal in non-interactive mode.",
                 defaultValue: false,
@@ -124,8 +112,8 @@ internal static class ServiceCommand
                 return ExitCodes.Success;
             }
 
-            await manager.RemoveAsync(targetScope, ct);
-            runtime.Output.WriteSuccess($"Removed {scopeName} service.");
+            await manager.RemoveAsync(ct);
+            runtime.Output.WriteSuccess("Removed system service.");
             return ExitCodes.Success;
         });
 
@@ -134,36 +122,32 @@ internal static class ServiceCommand
 
     private static Command BuildStartCommand(SheathRuntime runtime)
     {
-        Option<string?> scopeOption = CreateScopeOption();
         var noWaitOption = CreateNoWaitOption();
         Option<int> timeoutOption = CreateTimeoutOption();
 
         var command = new Command("start", "Validate bound config and start the sheath service")
         {
-            scopeOption,
             noWaitOption,
             timeoutOption,
         };
 
         command.SetAction(async (parseResult, ct) =>
         {
-            ServiceScope? scope = ParseScope(CliParsing.GetOptionalNonEmptyOption(parseResult, scopeOption));
             bool noWait = parseResult.GetValue(noWaitOption);
             TimeSpan timeout = ParseTimeout(parseResult.GetValue(timeoutOption));
 
             ServiceManager manager = runtime.CreateServiceManager();
-            ServiceControlResult result = await manager.StartAsync(scope, timeout, noWait, ct);
+            ServiceControlResult result = await manager.StartAsync(timeout, noWait, ct);
 
             if (result.Drift is not null)
             {
                 runtime.Output.WriteWarning(result.Drift.WarningMessage);
             }
 
-            string scopeName = ServiceManager.FormatScope(result.Scope);
             runtime.Output.WriteSuccess(
                 noWait
-                    ? $"Triggered start for {scopeName} service."
-                    : $"Started {scopeName} service."
+                    ? "Triggered start for system service."
+                    : "Started system service."
             );
             return ExitCodes.Success;
         });
@@ -173,7 +157,6 @@ internal static class ServiceCommand
 
     private static Command BuildStopCommand(SheathRuntime runtime)
     {
-        Option<string?> scopeOption = CreateScopeOption();
         var noWaitOption = CreateNoWaitOption();
         Option<int> timeoutOption = CreateTimeoutOption();
         var forceOption = new Option<bool>("--force")
@@ -183,7 +166,6 @@ internal static class ServiceCommand
 
         var command = new Command("stop", "Stop the running sheath service")
         {
-            scopeOption,
             noWaitOption,
             timeoutOption,
             forceOption,
@@ -191,19 +173,17 @@ internal static class ServiceCommand
 
         command.SetAction(async (parseResult, ct) =>
         {
-            ServiceScope? scope = ParseScope(CliParsing.GetOptionalNonEmptyOption(parseResult, scopeOption));
             bool noWait = parseResult.GetValue(noWaitOption);
             TimeSpan timeout = ParseTimeout(parseResult.GetValue(timeoutOption));
             bool force = parseResult.GetValue(forceOption);
 
             ServiceManager manager = runtime.CreateServiceManager();
-            ServiceControlResult result = await manager.StopAsync(scope, timeout, noWait, force, ct);
+            await manager.StopAsync(timeout, noWait, force, ct);
 
-            string scopeName = ServiceManager.FormatScope(result.Scope);
             runtime.Output.WriteSuccess(
                 noWait
-                    ? $"Triggered stop for {scopeName} service."
-                    : $"Stopped {scopeName} service."
+                    ? "Triggered stop for system service."
+                    : "Stopped system service."
             );
             return ExitCodes.Success;
         });
@@ -213,36 +193,32 @@ internal static class ServiceCommand
 
     private static Command BuildRestartCommand(SheathRuntime runtime)
     {
-        Option<string?> scopeOption = CreateScopeOption();
         var noWaitOption = CreateNoWaitOption();
         Option<int> timeoutOption = CreateTimeoutOption();
 
         var command = new Command("restart", "Validate bound config and restart the sheath service")
         {
-            scopeOption,
             noWaitOption,
             timeoutOption,
         };
 
         command.SetAction(async (parseResult, ct) =>
         {
-            ServiceScope? scope = ParseScope(CliParsing.GetOptionalNonEmptyOption(parseResult, scopeOption));
             bool noWait = parseResult.GetValue(noWaitOption);
             TimeSpan timeout = ParseTimeout(parseResult.GetValue(timeoutOption));
 
             ServiceManager manager = runtime.CreateServiceManager();
-            ServiceControlResult result = await manager.RestartAsync(scope, timeout, noWait, ct);
+            ServiceControlResult result = await manager.RestartAsync(timeout, noWait, ct);
 
             if (result.Drift is not null)
             {
                 runtime.Output.WriteWarning(result.Drift.WarningMessage);
             }
 
-            string scopeName = ServiceManager.FormatScope(result.Scope);
             runtime.Output.WriteSuccess(
                 noWait
-                    ? $"Triggered restart for {scopeName} service."
-                    : $"Restarted {scopeName} service."
+                    ? "Triggered restart for system service."
+                    : "Restarted system service."
             );
             return ExitCodes.Success;
         });
@@ -252,7 +228,6 @@ internal static class ServiceCommand
 
     private static Command BuildStatusCommand(SheathRuntime runtime)
     {
-        Option<string?> scopeOption = CreateScopeOption();
         var verboseOption = new Option<bool>("--verbose")
         {
             Description = "Display detailed service, core, and configuration tree"
@@ -260,19 +235,17 @@ internal static class ServiceCommand
 
         var command = new Command("status", "Show sheath service status and bound configuration")
         {
-            scopeOption,
             verboseOption,
         };
 
         command.SetAction(async (parseResult, ct) =>
         {
-            ServiceScope? scope = ParseScope(CliParsing.GetOptionalNonEmptyOption(parseResult, scopeOption));
             bool verbose = parseResult.GetValue(verboseOption);
 
             ServiceManager manager = runtime.CreateServiceManager();
-            ServiceStatusResult result = await manager.GetStatusAsync(scope, ct);
-            string scopeName = ServiceManager.FormatScope(result.Scope);
+            ServiceStatusResult result = await manager.GetStatusAsync(ct);
             string pidText = result.Status.MainPid?.ToString(CultureInfo.InvariantCulture) ?? "-";
+            string restartsText = result.Status.RestartCount.ToString(CultureInfo.InvariantCulture);
             string sinceText = string.IsNullOrWhiteSpace(result.Status.ActiveEnterTimestamp)
                 ? "-"
                 : result.Status.ActiveEnterTimestamp;
@@ -304,7 +277,7 @@ internal static class ServiceCommand
                 }
 
                 var root = new CliTreeNode(
-                    $"sheath.service ({scopeName})",
+                    "sheath.service (system)",
                     Children:
                     [
                         new CliTreeNode(
@@ -316,6 +289,7 @@ internal static class ServiceCommand
                                 new CliTreeNode("SubState", result.Status.SubState),
                                 new CliTreeNode("UnitFileState", result.Status.UnitFileState),
                                 new CliTreeNode("PID", pidText),
+                                new CliTreeNode("Restarts", restartsText),
                                 new CliTreeNode("ActiveSince", sinceText),
                             ]
                         ),
@@ -342,16 +316,23 @@ internal static class ServiceCommand
             {
                 IReadOnlyList<(string Key, string Value)> rows =
                 [
-                    ("Scope", scopeName),
                     ("State", $"{result.Status.ActiveState} ({result.Status.SubState})"),
                     ("Enabled", result.Status.UnitFileState),
                     ("PID", pidText),
+                    ("Restarts", restartsText),
                     ("Since", sinceText),
                     ("Core", coreText),
                     ("Config", result.Manifest.ConfigPath),
                 ];
 
-                runtime.Output.WriteKeyValuePanel($"Service Status ({scopeName})", rows);
+                runtime.Output.WriteKeyValuePanel("Service Status (system)", rows);
+            }
+
+            if (result.Status.RestartCount > 0)
+            {
+                runtime.Output.WriteWarning(
+                    $"Service has restarted {result.Status.RestartCount} time(s); run 'sheath service logs' to inspect crash details."
+                );
             }
 
             if (result.Drift is not null)
@@ -367,7 +348,6 @@ internal static class ServiceCommand
 
     private static Command BuildLogsCommand(SheathRuntime runtime)
     {
-        Option<string?> scopeOption = CreateScopeOption();
         var followOption = new Option<bool>("-f", "--follow")
         {
             Description = "Follow log output continuously"
@@ -380,14 +360,12 @@ internal static class ServiceCommand
 
         var command = new Command("logs", "Show or follow sheath service logs")
         {
-            scopeOption,
             followOption,
             linesOption,
         };
 
         command.SetAction(async (parseResult, ct) =>
         {
-            ServiceScope? scope = ParseScope(CliParsing.GetOptionalNonEmptyOption(parseResult, scopeOption));
             bool follow = parseResult.GetValue(followOption);
             int lines = parseResult.GetValue(linesOption);
             if (lines <= 0)
@@ -399,17 +377,11 @@ internal static class ServiceCommand
             }
 
             ServiceManager manager = runtime.CreateServiceManager();
-            return await manager.StreamLogsAsync(scope, follow, lines, ct);
+            return await manager.StreamLogsAsync(follow, lines, ct);
         });
 
         return command;
     }
-
-    private static Option<string?> CreateScopeOption() =>
-        new("--scope")
-        {
-            Description = "Service scope: system or user"
-        };
 
     private static Option<bool> CreateNoWaitOption() =>
         new("--no-wait")
@@ -424,33 +396,9 @@ internal static class ServiceCommand
             DefaultValueFactory = static _ => DefaultTimeoutSeconds
         };
 
-    private static ServiceScope? ParseScope(string? rawScope)
+    private static TimeSpan ParseTimeout(int timeoutSeconds)
     {
-        if (rawScope is null)
-        {
-            return null;
-        }
-
-        if (rawScope.Equals("system", StringComparison.OrdinalIgnoreCase))
-        {
-            return ServiceScope.System;
-        }
-
-        if (rawScope.Equals("user", StringComparison.OrdinalIgnoreCase))
-        {
-            return ServiceScope.User;
-        }
-
-        throw new CliCommandException(
-            ExitCodes.InvalidArguments,
-            $"Invalid service scope '{rawScope}'.",
-            "Specify '--scope system' or '--scope user'."
-        );
-    }
-
-    private static TimeSpan ParseTimeout(int seconds)
-    {
-        if (seconds <= 0)
+        if (timeoutSeconds <= 0)
         {
             throw new CliCommandException(
                 ExitCodes.InvalidArguments,
@@ -458,6 +406,6 @@ internal static class ServiceCommand
             );
         }
 
-        return TimeSpan.FromSeconds(seconds);
+        return TimeSpan.FromSeconds(timeoutSeconds);
     }
 }

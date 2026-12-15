@@ -68,8 +68,7 @@ internal sealed class SheathRuntime
             CoreStore,
             SettingsStore,
             new CoreInspector(ProcessRunner),
-            CoreLocator,
-            ServiceManifestStore);
+            CoreLocator);
 
     public RunManager CreateRunManager() =>
         new(

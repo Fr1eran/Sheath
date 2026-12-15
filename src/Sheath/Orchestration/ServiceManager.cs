@@ -8,7 +8,6 @@ internal sealed record ServiceInstallCommandRequest(
     string? ConfigFilePath = null,
     string? ConfigDirectoryPath = null,
     string? WorkingDirectory = null,
-    ServiceScope? Scope = null,
     bool NoEnable = false
 );
 
@@ -21,7 +20,6 @@ internal sealed record CoreDriftInfo(
 );
 
 internal sealed record ServiceInstallResult(
-    ServiceScope Scope,
     ServiceInstallOutcome Outcome,
     string? CoreVersion,
     string CoreSha256,
@@ -30,12 +28,10 @@ internal sealed record ServiceInstallResult(
 );
 
 internal sealed record ServiceControlResult(
-    ServiceScope Scope,
     CoreDriftInfo? Drift = null
 );
 
 internal sealed record ServiceStatusResult(
-    ServiceScope Scope,
     ServiceStatusInfo Status,
     ServiceManifestDto Manifest,
     CoreDriftInfo? Drift = null
@@ -47,13 +43,9 @@ internal sealed class ServiceManager(
     IServicePlatform servicePlatform,
     ServiceManifestStore manifestStore,
     SingBoxConfigChecker configChecker,
-    CoreLocator? coreLocator = null,
-    Func<bool>? isPrivilegedProcess = null
+    CoreLocator? coreLocator = null
 )
 {
-    private readonly Func<bool> _isPrivilegedProcess =
-        isPrivilegedProcess ?? (static () => Environment.IsPrivilegedProcess);
-
     public async Task<ServiceInstallResult> InstallAsync(
         ServiceInstallCommandRequest request,
         CancellationToken ct = default
@@ -69,12 +61,6 @@ internal sealed class ServiceManager(
         string? workingDir = string.IsNullOrWhiteSpace(request.WorkingDirectory)
             ? null
             : Path.GetFullPath(request.WorkingDirectory.Trim());
-
-        ServiceScope scope = ResolveInstallScope(request.Scope);
-        if (scope == ServiceScope.User)
-        {
-            processPlatform.EnsureNotSudoInvocation();
-        }
 
         SheathPaths callerPaths = processPlatform.IsSudoInvocation()
             ? processPlatform.ResolveCallerPaths(paths)
@@ -94,7 +80,6 @@ internal sealed class ServiceManager(
 
         ServiceInstallOutcome outcome = await servicePlatform.InstallAsync(
             new ServiceInstallRequest(
-                scope,
                 coreBinary.BinaryPath,
                 configPath,
                 isConfigDirectory,
@@ -107,11 +92,10 @@ internal sealed class ServiceManager(
         var manifest = new ServiceManifestDto
         {
             SchemaVersion = SheathJsonContext.SupportedSchemaVersion,
-            Scope = scope,
             CoreVersion = coreBinary.Version,
             CoreSha256 = coreSha256,
             CoreBinaryPath = outcome.EffectiveBinaryPath,
-            ConfigPath = configPath,
+            ConfigPath = outcome.EffectiveConfigPath,
             IsConfigDirectory = isConfigDirectory,
             WorkingDirectory = outcome.EffectiveStateDirectory,
             InstalledAtUtc = DateTimeOffset.UtcNow,
@@ -119,184 +103,120 @@ internal sealed class ServiceManager(
         await manifestStore.SaveAsync(manifest, ct);
 
         return new ServiceInstallResult(
-            scope,
             outcome,
             coreBinary.Version,
             coreSha256,
-            configPath,
+            outcome.EffectiveConfigPath,
             isConfigDirectory
         );
     }
 
-    public ServiceScope ResolveExistingScope(ServiceScope? requestedScope)
+    public void EnsureInstalled()
     {
-        if (requestedScope == ServiceScope.User)
+        if (!IsInstalled())
         {
-            processPlatform.EnsureNotSudoInvocation();
-        }
-
-        if (requestedScope is { } explicitScope)
-        {
-            if (!IsScopeInstalled(explicitScope))
-            {
-                string scopeText = FormatScope(explicitScope);
-                throw new CliCommandException(
-                    ExitCodes.ServiceUnavailable,
-                    $"Service is not installed for scope '{scopeText}'.",
-                    $"Run 'sheath service install --scope {scopeText} (-c <file> | -C <dir>)' first."
-                );
-            }
-
-            return explicitScope;
-        }
-
-        bool isSudo = processPlatform.IsSudoInvocation();
-        bool systemInstalled = IsScopeInstalled(ServiceScope.System);
-        bool userInstalled = !isSudo && IsScopeInstalled(ServiceScope.User);
-
-        return (systemInstalled, userInstalled) switch
-        {
-            (true, false) => ServiceScope.System,
-            (false, true) => ServiceScope.User,
-            (false, false) => throw new CliCommandException(
+            throw new CliCommandException(
                 ExitCodes.ServiceUnavailable,
-                "No sheath service is installed.",
-                "Run 'sheath service install (-c <file> | -C <dir>)' first."
-            ),
-            (true, true) => throw new CliCommandException(
-                ExitCodes.InvalidArguments,
-                "Both 'system' and 'user' services are installed.",
-                "Specify '--scope system' or '--scope user'."
-            ),
-        };
+                "Sheath service is not installed.",
+                "Run 'sudo sheath service install (-c <file> | -C <dir>)' first."
+            );
+        }
     }
 
-    public async Task<ServiceScope> RemoveAsync(
-        ServiceScope? requestedScope = null,
-        CancellationToken ct = default
-    )
+    public async Task RemoveAsync(CancellationToken ct = default)
     {
-        ServiceScope scope = ResolveExistingScope(requestedScope);
-        await servicePlatform.RemoveAsync(scope, ct);
-        manifestStore.Delete(scope);
-        if (scope == ServiceScope.System)
+        EnsureInstalled();
+        await servicePlatform.RemoveAsync(ct);
+        manifestStore.Delete();
+        TryDeleteDirectoryIfEmpty(paths.SystemScopeLibDir);
+        TryDeleteDirectoryIfEmpty(paths.SystemScopeLibexecDir);
+        TryDeleteDirectoryIfEmpty(paths.SystemConfigDir);
+        if (Path.GetDirectoryName(paths.SystemConfigDir) is { } parentConfigDir)
         {
-            TryDeleteDirectoryIfEmpty(paths.SystemScopeLibDir);
-            TryDeleteDirectoryIfEmpty(paths.SystemScopeLibexecDir);
+            TryDeleteDirectoryIfEmpty(parentConfigDir);
         }
-
-        return scope;
     }
 
     public async Task<ServiceControlResult> StartAsync(
-        ServiceScope? requestedScope,
         TimeSpan timeout,
         bool noWait,
         CancellationToken ct = default
     )
     {
-        ServiceScope scope = ResolveExistingScope(requestedScope);
-        ServiceManifestDto manifest = await LoadRequiredManifestAsync(scope, ct);
+        EnsureInstalled();
+        ServiceManifestDto manifest = await LoadRequiredManifestAsync(ct);
 
-        await ValidateServiceConfigAsync(scope, manifest, ct);
+        await ValidateServiceConfigAsync(manifest, ct);
 
         CoreDriftInfo? drift = await DetectCoreDriftAsync(manifest, ct);
-        await servicePlatform.StartAsync(scope, timeout, noWait, ct);
-        return new ServiceControlResult(scope, drift);
+        await servicePlatform.StartAsync(timeout, noWait, ct);
+        return new ServiceControlResult(drift);
     }
 
     public async Task<ServiceControlResult> StopAsync(
-        ServiceScope? requestedScope,
         TimeSpan timeout,
         bool noWait,
         bool force,
         CancellationToken ct = default
     )
     {
-        ServiceScope scope = ResolveExistingScope(requestedScope);
-        await servicePlatform.StopAsync(scope, timeout, noWait, force, ct);
-        return new ServiceControlResult(scope);
+        EnsureInstalled();
+        await servicePlatform.StopAsync(timeout, noWait, force, ct);
+        return new ServiceControlResult();
     }
 
     public async Task<ServiceControlResult> RestartAsync(
-        ServiceScope? requestedScope,
         TimeSpan timeout,
         bool noWait,
         CancellationToken ct = default
     )
     {
-        ServiceScope scope = ResolveExistingScope(requestedScope);
-        ServiceManifestDto manifest = await LoadRequiredManifestAsync(scope, ct);
+        EnsureInstalled();
+        ServiceManifestDto manifest = await LoadRequiredManifestAsync(ct);
 
-        await ValidateServiceConfigAsync(scope, manifest, ct);
+        await ValidateServiceConfigAsync(manifest, ct);
 
         CoreDriftInfo? drift = await DetectCoreDriftAsync(manifest, ct);
-        await servicePlatform.RestartAsync(scope, timeout, noWait, ct);
-        return new ServiceControlResult(scope, drift);
+        await servicePlatform.RestartAsync(timeout, noWait, ct);
+        return new ServiceControlResult(drift);
     }
 
     public async Task<ServiceStatusResult> GetStatusAsync(
-        ServiceScope? requestedScope = null,
         CancellationToken ct = default
     )
     {
-        ServiceScope scope = ResolveExistingScope(requestedScope);
-        ServiceManifestDto manifest = await LoadRequiredManifestAsync(scope, ct);
-        ServiceStatusInfo status = await servicePlatform.GetStatusAsync(scope, ct);
+        EnsureInstalled();
+        ServiceManifestDto manifest = await LoadRequiredManifestAsync(ct);
+        ServiceStatusInfo status = await servicePlatform.GetStatusAsync(ct);
         CoreDriftInfo? drift = await DetectCoreDriftAsync(manifest, ct);
 
-        return new ServiceStatusResult(scope, status, manifest, drift);
+        return new ServiceStatusResult(status, manifest, drift);
     }
 
     public Task<int> StreamLogsAsync(
-        ServiceScope? requestedScope,
         bool follow,
         int lines,
         CancellationToken ct = default
     )
     {
-        ServiceScope scope = ResolveExistingScope(requestedScope);
-        return servicePlatform.StreamLogsAsync(scope, follow, lines, ct);
+        EnsureInstalled();
+        return servicePlatform.StreamLogsAsync(follow, lines, ct);
     }
 
-    private ServiceScope ResolveInstallScope(ServiceScope? requestedScope)
-    {
-        if (requestedScope is { } explicitScope)
-        {
-            return explicitScope;
-        }
-
-        if (_isPrivilegedProcess() && !processPlatform.IsSudoInvocation())
-        {
-            return ServiceScope.System;
-        }
-
-        bool systemInstalled = IsScopeInstalled(ServiceScope.System);
-        bool userInstalled = IsScopeInstalled(ServiceScope.User);
-        if (systemInstalled != userInstalled)
-        {
-            return systemInstalled ? ServiceScope.System : ServiceScope.User;
-        }
-
-        return ServiceScope.User;
-    }
-
-    private bool IsScopeInstalled(ServiceScope scope) =>
-        servicePlatform.IsUnitInstalled(scope) || File.Exists(paths.GetServiceManifestPath(scope));
+    private bool IsInstalled() =>
+        servicePlatform.IsUnitInstalled() || manifestStore.Exists();
 
     private async Task<ServiceManifestDto> LoadRequiredManifestAsync(
-        ServiceScope scope,
         CancellationToken ct
     )
     {
-        ServiceManifestDto? manifest = await manifestStore.LoadAsync(scope, ct);
+        ServiceManifestDto? manifest = await manifestStore.LoadAsync(ct);
         if (manifest is null)
         {
-            string scopeText = FormatScope(scope);
             throw new CliCommandException(
                 ExitCodes.ServiceUnavailable,
-                $"Service manifest for scope '{scopeText}' was not found.",
-                $"Run 'sheath service install --scope {scopeText} (-c <file> | -C <dir>)' first."
+                "Service manifest was not found.",
+                "Run 'sudo sheath service install (-c <file> | -C <dir>)' first."
             );
         }
 
@@ -326,7 +246,6 @@ internal sealed class ServiceManager(
     }
 
     private async Task ValidateServiceConfigAsync(
-        ServiceScope scope,
         ServiceManifestDto manifest,
         CancellationToken ct
     )
@@ -335,38 +254,25 @@ internal sealed class ServiceManager(
             ? manifest.WorkingDirectory
             : null;
 
-        if (scope == ServiceScope.System)
-        {
-            IReadOnlyList<string> warnings = await servicePlatform.ValidateSystemConfigAsync(
-                manifest.CoreBinaryPath,
-                manifest.ConfigPath,
-                manifest.IsConfigDirectory,
-                workingDir,
-                ct
-            );
-
-            // If runuser was unavailable (fallback warning returned), still run SingBoxConfigChecker.
-            if (warnings.Count > 0)
-            {
-                await EnsureConfigValidAsync(
-                    manifest.CoreBinaryPath,
-                    manifest.ConfigPath,
-                    manifest.IsConfigDirectory,
-                    workingDir,
-                    ct
-                );
-            }
-
-            return;
-        }
-
-        await EnsureConfigValidAsync(
+        IReadOnlyList<string> warnings = await servicePlatform.ValidateSystemConfigAsync(
             manifest.CoreBinaryPath,
             manifest.ConfigPath,
             manifest.IsConfigDirectory,
             workingDir,
             ct
         );
+
+        // If runuser was unavailable (fallback warning returned), still run SingBoxConfigChecker.
+        if (warnings.Count > 0)
+        {
+            await EnsureConfigValidAsync(
+                manifest.CoreBinaryPath,
+                manifest.ConfigPath,
+                manifest.IsConfigDirectory,
+                workingDir,
+                ct
+            );
+        }
     }
 
     private static void TryDeleteDirectoryIfEmpty(string directoryPath)
@@ -418,14 +324,11 @@ internal sealed class ServiceManager(
             return null;
         }
 
-        string scopeArg = FormatScope(manifest.Scope);
         string configFlag = manifest.IsConfigDirectory ? "-C" : "-c";
-        string installCommand = manifest.Scope == ServiceScope.System
-            ? $"sudo sheath service install --scope {scopeArg} {configFlag} {manifest.ConfigPath}"
-            : $"sheath service install --scope {scopeArg} {configFlag} {manifest.ConfigPath}";
+        string installCommand = $"sudo sheath service install {configFlag} {manifest.ConfigPath}";
 
         string warning =
-            $"Core drift detected: {scopeArg} service is locked to SHA-256 {ShortSha(manifest.CoreSha256)}, " +
+            $"Core drift detected: system service is locked to SHA-256 {ShortSha(manifest.CoreSha256)}, " +
             $"while active core is {ShortSha(activeSha256)}. Re-run '{installCommand}' to update.";
 
         return new CoreDriftInfo(
@@ -470,14 +373,6 @@ internal sealed class ServiceManager(
             ? (Path.GetFullPath(configFilePath!.Trim()), false)
             : (Path.GetFullPath(configDirectoryPath!.Trim()), true);
     }
-
-    internal static string FormatScope(ServiceScope scope) =>
-        scope switch
-        {
-            ServiceScope.System => "system",
-            ServiceScope.User => "user",
-            _ => throw new ArgumentOutOfRangeException(nameof(scope), scope, "Unsupported service scope."),
-        };
 
     private static string ShortSha(string sha256) =>
         sha256.Length > 12 ? sha256[..12] : sha256;

@@ -25,8 +25,8 @@ public sealed class LinuxServicePlatformTests : IDisposable
             systemScopeLibDir: Path.Combine(_tempRoot, "usr-local-lib-sheath"),
             systemSystemdUnitPath: Path.Combine(_tempRoot, "etc-systemd-system", "sheath.service"),
             systemDefaultStateDir: Path.Combine(_tempRoot, "var-lib-sheath"),
-            userSystemdUnitPath: Path.Combine(_tempRoot, "user-systemd", "sheath.service"),
-            systemScopeLibexecDir: Path.Combine(_tempRoot, "usr-local-libexec-sheath")
+            systemScopeLibexecDir: Path.Combine(_tempRoot, "usr-local-libexec-sheath"),
+            systemConfigDir: Path.Combine(_tempRoot, "etc-sheath", "config")
         );
 
         _sourceBinaryPath = Path.Combine(_tempRoot, "src-bin", SheathPaths.CoreExecutableName);
@@ -35,7 +35,7 @@ public sealed class LinuxServicePlatformTests : IDisposable
 
         _configFilePath = Path.Combine(_tempRoot, "etc-sing-box", "config.json");
         Directory.CreateDirectory(Path.GetDirectoryName(_configFilePath)!);
-        File.WriteAllText(_configFilePath, "{}");
+        File.WriteAllText(_configFilePath, "{\"log\":{\"level\":\"info\"}}");
 
         _sysusersConfPath = Path.Combine(_tempRoot, "sysusers.d", "sheath.conf");
     }
@@ -49,37 +49,30 @@ public sealed class LinuxServicePlatformTests : IDisposable
     }
 
     [Fact]
-    public void IsUnitInstalled_ReflectsUnitFilePresenceForSystemAndUser()
+    public void IsUnitInstalled_ReflectsUnitFilePresence()
     {
         var platform = CreatePlatform(new RecordingRunner(), new StubProcessPlatform());
 
-        Assert.False(platform.IsUnitInstalled(ServiceScope.System));
-        Assert.False(platform.IsUnitInstalled(ServiceScope.User));
+        Assert.False(platform.IsUnitInstalled());
 
         Directory.CreateDirectory(Path.GetDirectoryName(_paths.SystemSystemdUnitPath)!);
         File.WriteAllText(_paths.SystemSystemdUnitPath, "[Unit]");
-        Assert.True(platform.IsUnitInstalled(ServiceScope.System));
-        Assert.False(platform.IsUnitInstalled(ServiceScope.User));
-
-        Directory.CreateDirectory(Path.GetDirectoryName(_paths.UserSystemdUnitPath)!);
-        File.WriteAllText(_paths.UserSystemdUnitPath, "[Unit]");
-        Assert.True(platform.IsUnitInstalled(ServiceScope.User));
+        Assert.True(platform.IsUnitInstalled());
     }
 
     [Fact]
-    public async Task SystemManagementOps_ThrowUnauthorizedWhenNotPrivileged_WhileReadOpsSucceed()
+    public async Task ManagementOps_ThrowUnauthorizedWhenNotPrivileged_WhileReadOpsSucceed()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         var runner = new RecordingRunner((_, _) => new ProcessResult(
             0,
-            "LoadState=loaded\nActiveState=active\nSubState=running\nUnitFileState=enabled\nMainPID=123\nActiveEnterTimestamp=Mon 2026-12-15 16:00:00 UTC\n",
+            "LoadState=loaded\nActiveState=active\nSubState=running\nUnitFileState=enabled\nMainPID=123\nActiveEnterTimestamp=Mon 2026-12-15 16:00:00 UTC\nNRestarts=0\n",
             string.Empty
         ));
         var procPlatform = new StubProcessPlatform();
         var platform = CreatePlatform(runner, procPlatform, isPrivileged: false);
 
         var request = new ServiceInstallRequest(
-            ServiceScope.System,
             _sourceBinaryPath,
             _configFilePath,
             IsConfigDirectory: false,
@@ -88,54 +81,43 @@ public sealed class LinuxServicePlatformTests : IDisposable
         );
 
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => platform.InstallAsync(request, ct));
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => platform.RemoveAsync(ServiceScope.System, ct));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => platform.RemoveAsync(ct));
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
-            platform.StartAsync(ServiceScope.System, TimeSpan.FromSeconds(5), noWait: true, ct));
+            platform.StartAsync(TimeSpan.FromSeconds(5), noWait: true, ct));
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
-            platform.StopAsync(ServiceScope.System, TimeSpan.FromSeconds(5), noWait: true, force: false, ct));
+            platform.StopAsync(TimeSpan.FromSeconds(5), noWait: true, force: false, ct));
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
-            platform.RestartAsync(ServiceScope.System, TimeSpan.FromSeconds(5), noWait: true, ct));
+            platform.RestartAsync(TimeSpan.FromSeconds(5), noWait: true, ct));
 
-        ServiceStatusInfo status = await platform.GetStatusAsync(ServiceScope.System, ct);
+        ServiceStatusInfo status = await platform.GetStatusAsync(ct);
         Assert.Equal("active", status.ActiveState);
         Assert.Equal(123, status.MainPid);
+        Assert.Equal(0, status.RestartCount);
 
-        int logsExit = await platform.StreamLogsAsync(ServiceScope.System, follow: false, lines: 20, ct);
+        int logsExit = await platform.StreamLogsAsync(follow: false, lines: 20, ct);
         Assert.Equal(0, logsExit);
     }
 
     [Fact]
-    public async Task UserScopeOps_EnforceEnsureNotSudoInvocation()
+    public void BuildSystemUnitContent_IncludesAllFiveOfficialSingBoxCapabilities()
     {
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        var runner = new RecordingRunner();
-        var procPlatform = new StubProcessPlatform { SudoInvocation = true };
-        var platform = CreatePlatform(runner, procPlatform, isPrivileged: true);
-
-        var request = new ServiceInstallRequest(
-            ServiceScope.User,
-            _sourceBinaryPath,
-            _configFilePath,
-            IsConfigDirectory: false,
-            StateDirectory: null,
-            Enable: false
+        string unit = LinuxServicePlatform.BuildSystemUnitContent(
+            "/usr/local/libexec/sheath/sing-box",
+            "/etc/sheath/config/config.json",
+            isConfigDirectory: false,
+            "/var/lib/sheath",
+            includeStateDirectoryDirective: true
         );
 
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => platform.InstallAsync(request, ct));
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => platform.RemoveAsync(ServiceScope.User, ct));
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
-            platform.StartAsync(ServiceScope.User, TimeSpan.FromSeconds(5), noWait: true, ct));
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
-            platform.StopAsync(ServiceScope.User, TimeSpan.FromSeconds(5), noWait: true, force: false, ct));
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
-            platform.RestartAsync(ServiceScope.User, TimeSpan.FromSeconds(5), noWait: true, ct));
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => platform.GetStatusAsync(ServiceScope.User, ct));
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
-            platform.StreamLogsAsync(ServiceScope.User, follow: false, lines: 10, ct));
+        const string expectedCaps =
+            "CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH";
+
+        Assert.Contains($"AmbientCapabilities={expectedCaps}", unit);
+        Assert.Contains($"CapabilityBoundingSet={expectedCaps}", unit);
     }
 
     [Fact]
-    public async Task InstallSystem_CreatesSysusersCopiesBinaryWritesUnitAndReloadsSystemd()
+    public async Task Install_MirrorsConfigFile_CreatesSysusers_WritesUnitAndReloadsSystemd()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         var runner = new RecordingRunner((program, args) =>
@@ -157,7 +139,6 @@ public sealed class LinuxServicePlatformTests : IDisposable
 
         var outcome = await platform.InstallAsync(
             new ServiceInstallRequest(
-                ServiceScope.System,
                 _sourceBinaryPath,
                 _configFilePath,
                 IsConfigDirectory: false,
@@ -167,8 +148,10 @@ public sealed class LinuxServicePlatformTests : IDisposable
             ct
         );
 
+        string expectedMirroredConfig = Path.Combine(_paths.SystemConfigDir, "config.json");
         Assert.Equal(_paths.SystemSystemdUnitPath, outcome.UnitFilePath);
         Assert.Equal(_paths.SystemServiceBinaryPath, outcome.EffectiveBinaryPath);
+        Assert.Equal(expectedMirroredConfig, outcome.EffectiveConfigPath);
         Assert.Equal(_paths.SystemDefaultStateDir, outcome.EffectiveStateDirectory);
         Assert.True(outcome.Enabled);
         Assert.Empty(outcome.Warnings);
@@ -176,21 +159,37 @@ public sealed class LinuxServicePlatformTests : IDisposable
         Assert.True(File.Exists(_paths.SystemServiceBinaryPath));
         Assert.Equal("fake-sing-box-binary", File.ReadAllText(_paths.SystemServiceBinaryPath));
 
+        Assert.True(File.Exists(expectedMirroredConfig));
+        Assert.Equal("{\"log\":{\"level\":\"info\"}}", File.ReadAllText(expectedMirroredConfig));
+
         Assert.True(File.Exists(_sysusersConfPath));
         Assert.Contains("u sing-box - \"sing-box service user\"", File.ReadAllText(_sysusersConfPath));
 
         string unitText = File.ReadAllText(_paths.SystemSystemdUnitPath);
         Assert.Contains("User=sing-box", unitText);
-        Assert.Contains("AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE", unitText);
-        Assert.Contains("CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE", unitText);
+        Assert.Contains(
+            "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH",
+            unitText
+        );
+        Assert.Contains(
+            "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH",
+            unitText
+        );
         Assert.Contains("NoNewPrivileges=yes", unitText);
         Assert.Contains("StateDirectory=sheath", unitText);
         Assert.Contains(
-            $"ExecStart={_paths.SystemServiceBinaryPath} run -c {_configFilePath} -D {_paths.SystemDefaultStateDir}",
+            $"ExecStart={_paths.SystemServiceBinaryPath} run -c {expectedMirroredConfig} -D {_paths.SystemDefaultStateDir}",
             unitText);
         Assert.Contains("Restart=on-failure", unitText);
         Assert.Contains("WantedBy=multi-user.target", unitText);
 
+        Assert.Contains(
+            runner.Calls,
+            c => c.Program == "runuser"
+                 && c.Args.SequenceEqual([
+                     "-u", "sing-box", "--", _paths.SystemServiceBinaryPath, "check", "-c", expectedMirroredConfig
+                 ])
+        );
         Assert.Contains(runner.Calls,
             c => c.Program == "systemd-sysusers" && c.Args.SequenceEqual([_sysusersConfPath]));
         Assert.Contains(runner.Calls, c => c.Program == "systemctl" && c.Args.SequenceEqual(["daemon-reload"]));
@@ -199,9 +198,19 @@ public sealed class LinuxServicePlatformTests : IDisposable
     }
 
     [Fact]
-    public async Task InstallSystem_WithExplicitStateDir_OmitsStateDirectoryDirectiveAndChecksWritable()
+    public async Task Install_MirrorsConfigDirectoryRecursively_AndCleansStaleFilesOnReinstall()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
+        string sourceDir = Path.Combine(_tempRoot, "conf-dir");
+        string subDir = Path.Combine(sourceDir, "conf.d");
+        Directory.CreateDirectory(subDir);
+        await File.WriteAllTextAsync(Path.Combine(sourceDir, "00-base.json"), "{\"a\":1}", ct);
+        await File.WriteAllTextAsync(Path.Combine(subDir, "10-outbounds.json"), "{\"b\":2}", ct);
+
+        Directory.CreateDirectory(_paths.SystemConfigDir);
+        string staleFile = Path.Combine(_paths.SystemConfigDir, "stale.json");
+        await File.WriteAllTextAsync(staleFile, "stale", ct);
+
         string explicitStateDir = Path.Combine(_tempRoot, "custom-state");
         var runner = new RecordingRunner((program, _) =>
             program == "getenforce"
@@ -212,9 +221,8 @@ public sealed class LinuxServicePlatformTests : IDisposable
 
         var outcome = await platform.InstallAsync(
             new ServiceInstallRequest(
-                ServiceScope.System,
                 _sourceBinaryPath,
-                Path.Combine(_tempRoot, "conf-dir"),
+                sourceDir,
                 IsConfigDirectory: true,
                 StateDirectory: explicitStateDir,
                 Enable: false
@@ -222,7 +230,12 @@ public sealed class LinuxServicePlatformTests : IDisposable
             ct
         );
 
+        Assert.Equal(_paths.SystemConfigDir, outcome.EffectiveConfigPath);
         Assert.Equal(explicitStateDir, outcome.EffectiveStateDirectory);
+        Assert.False(File.Exists(staleFile));
+        Assert.Equal("{\"a\":1}", File.ReadAllText(Path.Combine(_paths.SystemConfigDir, "00-base.json")));
+        Assert.Equal("{\"b\":2}", File.ReadAllText(Path.Combine(_paths.SystemConfigDir, "conf.d", "10-outbounds.json")));
+
         Assert.Contains(
             runner.Calls,
             c => c.Program == "runuser"
@@ -235,19 +248,19 @@ public sealed class LinuxServicePlatformTests : IDisposable
             c => c.Program == "runuser"
                  && c.Args.SequenceEqual([
                      "-u", "sing-box", "--", _paths.SystemServiceBinaryPath, "check", "-C",
-                     Path.Combine(_tempRoot, "conf-dir"), "-D", explicitStateDir
+                     _paths.SystemConfigDir, "-D", explicitStateDir
                  ])
         );
 
         string unitText = File.ReadAllText(_paths.SystemSystemdUnitPath);
         Assert.DoesNotContain("StateDirectory=sheath", unitText);
-        Assert.Contains($" run -C {Path.Combine(_tempRoot, "conf-dir")} -D {explicitStateDir}", unitText);
+        Assert.Contains($" run -C {_paths.SystemConfigDir} -D {explicitStateDir}", unitText);
         Assert.DoesNotContain(runner.Calls, c => c.Program == "systemd-sysusers");
         Assert.DoesNotContain(runner.Calls, c => c.Program == "systemctl" && c.Args.Contains("enable"));
     }
 
     [Fact]
-    public async Task InstallSystem_SeLinuxEnforcing_RunsRestoreconAndThrowsPermissionDeniedOnFailure()
+    public async Task Install_SeLinuxEnforcing_RunsRestoreconAndThrowsPermissionDeniedOnFailure()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         var runner = new RecordingRunner((program, _) => program switch
@@ -261,7 +274,6 @@ public sealed class LinuxServicePlatformTests : IDisposable
         var ex = await Assert.ThrowsAsync<CliCommandException>(() =>
             platform.InstallAsync(
                 new ServiceInstallRequest(
-                    ServiceScope.System,
                     _sourceBinaryPath,
                     _configFilePath,
                     IsConfigDirectory: false,
@@ -281,50 +293,7 @@ public sealed class LinuxServicePlatformTests : IDisposable
     }
 
     [Fact]
-    public async Task InstallUser_DoesNotCopyBinary_AndWarnsWhenLingerIsDisabled()
-    {
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        var runner = new RecordingRunner((program, _) => program switch
-        {
-            "loginctl" => new ProcessResult(0, "Linger=no\n", string.Empty),
-            _ => new ProcessResult(0, string.Empty, string.Empty),
-        });
-        var platform = CreatePlatform(runner, new StubProcessPlatform(), isPrivileged: false, currentUser: "arch");
-
-        var outcome = await platform.InstallAsync(
-            new ServiceInstallRequest(
-                ServiceScope.User,
-                _sourceBinaryPath,
-                _configFilePath,
-                IsConfigDirectory: false,
-                StateDirectory: null,
-                Enable: true
-            ),
-            ct
-        );
-
-        Assert.Equal(_paths.UserSystemdUnitPath, outcome.UnitFilePath);
-        Assert.Equal(_sourceBinaryPath, outcome.EffectiveBinaryPath);
-        Assert.False(File.Exists(_paths.SystemServiceBinaryPath));
-
-        string unitText = File.ReadAllText(_paths.UserSystemdUnitPath);
-        Assert.Contains($"ExecStart={_sourceBinaryPath} run -c {_configFilePath} -D {_paths.StateDir}", unitText);
-        Assert.Contains("WantedBy=default.target", unitText);
-        Assert.DoesNotContain("User=sing-box", unitText);
-
-        Assert.Contains(runner.Calls,
-            c => c.Program == "systemctl" && c.Args.SequenceEqual(["--user", "daemon-reload"]));
-        Assert.Contains(runner.Calls,
-            c => c.Program == "systemctl" && c.Args.SequenceEqual(["--user", "enable", "sheath.service"]));
-        Assert.Contains(runner.Calls,
-            c => c.Program == "loginctl" && c.Args.SequenceEqual(["show-user", "arch", "-p", "Linger"]));
-
-        Assert.Single(outcome.Warnings);
-        Assert.Contains("Linger=no", outcome.Warnings[0]);
-    }
-
-    [Fact]
-    public async Task StartAsync_PollsUntilActiveRunning_AndThrowsOnFailedOrTimeout()
+    public async Task StartAsync_PollsUntilActiveRunning_AndSurfacesJournalLogsOnCrashOrTimeout()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         int showCount = 0;
@@ -334,35 +303,67 @@ public sealed class LinuxServicePlatformTests : IDisposable
             {
                 showCount++;
                 return showCount < 2
-                    ? new ProcessResult(0, "ActiveState=activating\nSubState=start-pre\nMainPID=0\n", string.Empty)
-                    : new ProcessResult(0, "ActiveState=active\nSubState=running\nMainPID=900\n", string.Empty);
+                    ? new ProcessResult(0, "ActiveState=activating\nSubState=start-pre\nMainPID=0\nNRestarts=0\n", string.Empty)
+                    : new ProcessResult(0, "ActiveState=active\nSubState=running\nMainPID=900\nNRestarts=0\n", string.Empty);
             }
 
             return new ProcessResult(0, string.Empty, string.Empty);
         });
         var platform = CreatePlatform(runner, new StubProcessPlatform(), isPrivileged: true);
 
-        await platform.StartAsync(ServiceScope.System, TimeSpan.FromSeconds(2), noWait: false, ct);
+        await platform.StartAsync(TimeSpan.FromSeconds(2), noWait: false, ct);
         Assert.Equal(2, showCount);
 
         var failedRunner = new RecordingRunner((program, args) =>
-            program == "systemctl" && args.Contains("show")
-                ? new ProcessResult(0, "ActiveState=failed\nSubState=failed\nMainPID=0\n", string.Empty)
-                : new ProcessResult(0, string.Empty, string.Empty));
+        {
+            if (program == "systemctl" && args.Contains("show"))
+            {
+                return new ProcessResult(0, "ActiveState=failed\nSubState=failed\nMainPID=0\nNRestarts=1\n", string.Empty);
+            }
+
+            if (program == "journalctl")
+            {
+                return new ProcessResult(0, "FATAL[0000] configure tun interface: operation not permitted\n", string.Empty);
+            }
+
+            return new ProcessResult(0, string.Empty, string.Empty);
+        });
         var failedPlatform = CreatePlatform(failedRunner, new StubProcessPlatform(), isPrivileged: true);
 
         var failedEx = await Assert.ThrowsAsync<CliCommandException>(() =>
-            failedPlatform.RestartAsync(ServiceScope.System, TimeSpan.FromSeconds(2), noWait: false, ct));
+            failedPlatform.RestartAsync(TimeSpan.FromSeconds(2), noWait: false, ct));
         Assert.Equal(ExitCodes.GeneralError, failedEx.ExitCode);
+        Assert.Contains("operation not permitted", failedEx.Hint, StringComparison.Ordinal);
+
+        var autoRestartRunner = new RecordingRunner((program, args) =>
+        {
+            if (program == "systemctl" && args.Contains("show"))
+            {
+                return new ProcessResult(0, "ActiveState=activating\nSubState=auto-restart\nMainPID=0\nNRestarts=1\n", string.Empty);
+            }
+
+            if (program == "journalctl")
+            {
+                return new ProcessResult(0, "FATAL[0000] decode config: invalid json\n", string.Empty);
+            }
+
+            return new ProcessResult(0, string.Empty, string.Empty);
+        });
+        var autoRestartPlatform = CreatePlatform(autoRestartRunner, new StubProcessPlatform(), isPrivileged: true);
+
+        var crashEx = await Assert.ThrowsAsync<CliCommandException>(() =>
+            autoRestartPlatform.StartAsync(TimeSpan.FromSeconds(2), noWait: false, ct));
+        Assert.Equal(ExitCodes.GeneralError, crashEx.ExitCode);
+        Assert.Contains("decode config: invalid json", crashEx.Hint, StringComparison.Ordinal);
 
         var timeoutRunner = new RecordingRunner((program, args) =>
             program == "systemctl" && args.Contains("show")
-                ? new ProcessResult(0, "ActiveState=activating\nSubState=start\nMainPID=0\n", string.Empty)
+                ? new ProcessResult(0, "ActiveState=activating\nSubState=start\nMainPID=0\nNRestarts=0\n", string.Empty)
                 : new ProcessResult(0, string.Empty, string.Empty));
         var timeoutPlatform = CreatePlatform(timeoutRunner, new StubProcessPlatform(), isPrivileged: true);
 
         var timeoutEx = await Assert.ThrowsAsync<CliCommandException>(() =>
-            timeoutPlatform.StartAsync(ServiceScope.System, TimeSpan.FromMilliseconds(25), noWait: false, ct));
+            timeoutPlatform.StartAsync(TimeSpan.FromMilliseconds(25), noWait: false, ct));
         Assert.Equal(ExitCodes.Timeout, timeoutEx.ExitCode);
     }
 
@@ -373,7 +374,7 @@ public sealed class LinuxServicePlatformTests : IDisposable
         var runner = new RecordingRunner();
         var platform = CreatePlatform(runner, new StubProcessPlatform(), isPrivileged: true);
 
-        await platform.StopAsync(ServiceScope.System, TimeSpan.FromSeconds(5), noWait: false, force: true, ct);
+        await platform.StopAsync(TimeSpan.FromSeconds(5), noWait: false, force: true, ct);
 
         Assert.Contains(runner.Calls,
             c => c.Program == "systemctl" && c.Args.SequenceEqual(["kill", "--signal=SIGKILL", "sheath.service"]));
@@ -382,19 +383,18 @@ public sealed class LinuxServicePlatformTests : IDisposable
     }
 
     [Fact]
-    public async Task GetStatusAsync_ParsesSystemctlShowOutput()
+    public async Task GetStatusAsync_ParsesSystemctlShowOutputIncludingNRestarts()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         var runner = new RecordingRunner((_, _) => new ProcessResult(
             0,
-            "LoadState=loaded\nActiveState=active\nSubState=running\nUnitFileState=enabled\nMainPID=4242\nActiveEnterTimestamp=Tue 2026-12-15 10:00:00 UTC\n",
+            "LoadState=loaded\nActiveState=active\nSubState=running\nUnitFileState=enabled\nMainPID=4242\nActiveEnterTimestamp=Tue 2026-12-15 10:00:00 UTC\nNRestarts=3\n",
             string.Empty
         ));
         var platform = CreatePlatform(runner, new StubProcessPlatform(), isPrivileged: false);
 
-        ServiceStatusInfo status = await platform.GetStatusAsync(ServiceScope.User, ct);
+        ServiceStatusInfo status = await platform.GetStatusAsync(ct);
 
-        Assert.Equal(ServiceScope.User, status.Scope);
         Assert.True(status.IsInstalled);
         Assert.Equal("loaded", status.LoadState);
         Assert.Equal("active", status.ActiveState);
@@ -402,7 +402,11 @@ public sealed class LinuxServicePlatformTests : IDisposable
         Assert.Equal("enabled", status.UnitFileState);
         Assert.Equal(4242, status.MainPid);
         Assert.Equal("Tue 2026-12-15 10:00:00 UTC", status.ActiveEnterTimestamp);
-        Assert.Contains(runner.Calls, c => c.Program == "systemctl" && c.Args[0] == "--user" && c.Args[1] == "show");
+        Assert.Equal(3, status.RestartCount);
+        Assert.Contains(
+            runner.Calls,
+            c => c.Program == "systemctl" && c.Args.Contains("show") && c.Args.Contains("NRestarts")
+        );
     }
 
     [Fact]
@@ -412,34 +416,38 @@ public sealed class LinuxServicePlatformTests : IDisposable
         var procPlatform = new StubProcessPlatform { ForegroundExitCode = 0 };
         var platform = CreatePlatform(new RecordingRunner(), procPlatform, isPrivileged: false);
 
-        int sysExit = await platform.StreamLogsAsync(ServiceScope.System, follow: false, lines: 50, ct);
+        int sysExit = await platform.StreamLogsAsync(follow: false, lines: 50, ct);
         Assert.Equal(0, sysExit);
         Assert.Equal("journalctl", procPlatform.LastForegroundExecutable);
         Assert.Equal(["-u", "sheath.service", "-n", "50", "--no-pager"], procPlatform.LastForegroundArgs);
 
-        int userExit = await platform.StreamLogsAsync(ServiceScope.User, follow: true, lines: 25, ct);
-        Assert.Equal(0, userExit);
+        int followExit = await platform.StreamLogsAsync(follow: true, lines: 25, ct);
+        Assert.Equal(0, followExit);
         Assert.Equal("journalctl", procPlatform.LastForegroundExecutable);
-        Assert.Equal(["--user", "-u", "sheath.service", "-n", "25", "-f", "--no-pager"],
+        Assert.Equal(["-u", "sheath.service", "-n", "25", "-f", "--no-pager"],
             procPlatform.LastForegroundArgs);
     }
 
     [Fact]
-    public async Task RemoveAsync_DeletesUnitAndSystemBinaryAndReloads()
+    public async Task RemoveAsync_DeletesUnitBinaryMirroredConfigAndEmptyParent_AndReloads()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         Directory.CreateDirectory(Path.GetDirectoryName(_paths.SystemSystemdUnitPath)!);
         File.WriteAllText(_paths.SystemSystemdUnitPath, "[Unit]");
         Directory.CreateDirectory(Path.GetDirectoryName(_paths.SystemServiceBinaryPath)!);
         File.WriteAllText(_paths.SystemServiceBinaryPath, "bin");
+        Directory.CreateDirectory(_paths.SystemConfigDir);
+        File.WriteAllText(Path.Combine(_paths.SystemConfigDir, "config.json"), "{}");
 
         var runner = new RecordingRunner();
         var platform = CreatePlatform(runner, new StubProcessPlatform(), isPrivileged: true);
 
-        await platform.RemoveAsync(ServiceScope.System, ct);
+        await platform.RemoveAsync(ct);
 
         Assert.False(File.Exists(_paths.SystemSystemdUnitPath));
         Assert.False(File.Exists(_paths.SystemServiceBinaryPath));
+        Assert.False(Directory.Exists(_paths.SystemConfigDir));
+        Assert.False(Directory.Exists(Path.GetDirectoryName(_paths.SystemConfigDir)!));
         Assert.Contains(runner.Calls,
             c => c.Program == "systemctl" && c.Args.SequenceEqual(["stop", "sheath.service"]));
         Assert.Contains(runner.Calls,
@@ -450,15 +458,13 @@ public sealed class LinuxServicePlatformTests : IDisposable
     private LinuxServicePlatform CreatePlatform(
         IProcessRunner runner,
         IProcessPlatform processPlatform,
-        bool isPrivileged = false,
-        string currentUser = "tester"
+        bool isPrivileged = false
     ) =>
         new(
             _paths,
             runner,
             processPlatform,
             () => isPrivileged,
-            () => currentUser,
             _sysusersConfPath,
             TimeSpan.FromMilliseconds(5)
         );

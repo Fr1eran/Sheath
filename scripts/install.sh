@@ -16,7 +16,7 @@ Install the sheath CLI binary from GitHub Releases (Linux only).
 
 Options:
   --version <tag>   Release tag to install (default: latest release)
-  --dir <path>      Installation directory (default: $HOME/.local/bin)
+  --dir <path>      Installation directory (default: /usr/local/bin)
   -h, --help        Show this help message and exit
 
 Environment variables:
@@ -162,23 +162,45 @@ verify_checksum() {
     fi
 }
 
-check_install_dir_writable() {
+NEED_SUDO=0
+
+run_priv() {
+    if [ "$NEED_SUDO" -eq 1 ]; then
+        sudo "$@"
+    else
+        "$@"
+    fi
+}
+
+check_install_permissions() {
     target_dir="$1"
     if [ -e "$target_dir" ]; then
         [ -d "$target_dir" ] || die "Target path '$target_dir' exists and is not a directory."
-        [ -w "$target_dir" ] || die "Target directory '$target_dir' is not writable. Re-run with sudo or specify a writable directory via --dir <path>."
+        if [ -w "$target_dir" ] || [ "$(id -u)" -eq 0 ]; then
+            NEED_SUDO=0
+            return 0
+        fi
+    else
+        parent_dir="$target_dir"
+        while [ ! -e "$parent_dir" ]; do
+            next_parent="$(dirname "$parent_dir")"
+            [ "$next_parent" != "$parent_dir" ] || break
+            parent_dir="$next_parent"
+        done
+
+        [ -d "$parent_dir" ] || die "Parent path '$parent_dir' for '$target_dir' is not a directory."
+        if [ -w "$parent_dir" ] || [ "$(id -u)" -eq 0 ]; then
+            NEED_SUDO=0
+            return 0
+        fi
+    fi
+
+    if command -v sudo >/dev/null 2>&1; then
+        NEED_SUDO=1
         return 0
     fi
 
-    parent_dir="$target_dir"
-    while [ ! -e "$parent_dir" ]; do
-        next_parent="$(dirname "$parent_dir")"
-        [ "$next_parent" != "$parent_dir" ] || break
-        parent_dir="$next_parent"
-    done
-
-    [ -d "$parent_dir" ] || die "Parent path '$parent_dir' for '$target_dir' is not a directory."
-    [ -w "$parent_dir" ] || die "Cannot create target directory '$target_dir' (parent '$parent_dir' is not writable). Re-run with sudo or specify a writable directory via --dir <path>."
+    die "Target directory '$target_dir' is not writable and 'sudo' is not available. Specify a writable directory via --dir <path>."
 }
 
 main() {
@@ -187,8 +209,7 @@ main() {
     detect_downloader
 
     if [ -z "$INSTALL_DIR" ]; then
-        [ -n "${HOME:-}" ] || die "HOME is not set; specify --dir <path> or SHEATH_INSTALL_DIR."
-        INSTALL_DIR="${HOME}/.local/bin"
+        INSTALL_DIR="/usr/local/bin"
     fi
 
     # Strip trailing slash unless INSTALL_DIR is "/"
@@ -200,7 +221,7 @@ main() {
             ;;
     esac
 
-    check_install_dir_writable "$INSTALL_DIR"
+    check_install_permissions "$INSTALL_DIR"
 
     if [ -n "$VERSION" ]; then
         TAG="$VERSION"
@@ -229,22 +250,21 @@ main() {
     [ -f "$EXTRACTED_BIN" ] || die "Archive ${ARCHIVE} does not contain expected 'sheath' binary."
     chmod 0755 "$EXTRACTED_BIN"
 
-    if ! mkdir -p "$INSTALL_DIR" 2>/dev/null; then
-        die "Cannot create target directory '$INSTALL_DIR'. Re-run with sudo or specify a writable directory via --dir <path>."
-    fi
-
-    if [ ! -w "$INSTALL_DIR" ]; then
-        die "Target directory '$INSTALL_DIR' is not writable. Re-run with sudo or specify a writable directory via --dir <path>."
+    if [ ! -d "$INSTALL_DIR" ]; then
+        run_priv mkdir -p "$INSTALL_DIR" || die "Failed to create target directory '$INSTALL_DIR'."
     fi
 
     STAGED_BIN="${INSTALL_DIR}/.sheath.tmp.$$"
-    if ! cp "$EXTRACTED_BIN" "$STAGED_BIN"; then
-        rm -f "$STAGED_BIN"
+    if ! run_priv cp "$EXTRACTED_BIN" "$STAGED_BIN"; then
+        run_priv rm -f "$STAGED_BIN" 2>/dev/null || true
         die "Failed to copy sheath binary into '$INSTALL_DIR'."
     fi
-    chmod 0755 "$STAGED_BIN"
-    if ! mv -f "$STAGED_BIN" "${INSTALL_DIR}/sheath"; then
-        rm -f "$STAGED_BIN"
+    run_priv chmod 0755 "$STAGED_BIN" || {
+        run_priv rm -f "$STAGED_BIN" 2>/dev/null || true
+        die "Failed to set permissions on '${STAGED_BIN}'."
+    }
+    if ! run_priv mv -f "$STAGED_BIN" "${INSTALL_DIR}/sheath"; then
+        run_priv rm -f "$STAGED_BIN" 2>/dev/null || true
         die "Failed to install sheath binary into '${INSTALL_DIR}/sheath'."
     fi
 
@@ -259,13 +279,6 @@ main() {
             printf '  export PATH="%s:%s"\n' "$INSTALL_DIR" "\$PATH"
             ;;
     esac
-
-    if [ "$INSTALL_DIR" != "/usr/local/bin" ] && [ "$INSTALL_DIR" != "/usr/bin" ]; then
-        printf '\nNote: sheath was installed to %s.\n' "$INSTALL_DIR"
-        printf 'If you plan to use system-wide services (sudo sheath service install --scope system),\n'
-        printf 'installing to /usr/local/bin (SHEATH_INSTALL_DIR=/usr/local/bin) or checking\n'
-        printf 'sudo secure_path is recommended.\n'
-    fi
 }
 
 main "$@"

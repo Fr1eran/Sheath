@@ -12,6 +12,7 @@ internal sealed class LinuxServicePlatform : IServicePlatform
     internal const string UnitName = "sheath.service";
     internal const string DefaultSysusersConfPath = "/usr/lib/sysusers.d/sheath.conf";
     private const string ServiceUserName = "sing-box";
+    private const int CrashLogLines = 10;
 
     private static readonly UnixFileMode Mode0644 =
         UnixFileMode.UserRead
@@ -34,7 +35,6 @@ internal sealed class LinuxServicePlatform : IServicePlatform
     private readonly IProcessRunner _processRunner;
     private readonly IProcessPlatform _processPlatform;
     private readonly Func<bool> _isPrivilegedProcess;
-    private readonly Func<string?> _getCurrentUser;
     private readonly string _sysusersConfPath;
     private readonly TimeSpan _pollInterval;
 
@@ -43,7 +43,6 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         IProcessRunner processRunner,
         IProcessPlatform processPlatform,
         Func<bool>? isPrivilegedProcess = null,
-        Func<string?>? getCurrentUser = null,
         string? sysusersConfPath = null,
         TimeSpan? pollInterval = null
     )
@@ -56,7 +55,6 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         _processRunner = processRunner;
         _processPlatform = processPlatform;
         _isPrivilegedProcess = isPrivilegedProcess ?? (static () => Environment.IsPrivilegedProcess);
-        _getCurrentUser = getCurrentUser ?? (static () => Environment.UserName);
         _sysusersConfPath = string.IsNullOrWhiteSpace(sysusersConfPath)
             ? DefaultSysusersConfPath
             : sysusersConfPath;
@@ -65,7 +63,7 @@ internal sealed class LinuxServicePlatform : IServicePlatform
             : DefaultPollInterval;
     }
 
-    public bool IsUnitInstalled(ServiceScope scope) => File.Exists(GetUnitPath(scope));
+    public bool IsUnitInstalled() => File.Exists(_paths.SystemSystemdUnitPath);
 
     public async Task<ServiceInstallOutcome> InstallAsync(
         ServiceInstallRequest request,
@@ -76,6 +74,8 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         ArgumentException.ThrowIfNullOrWhiteSpace(request.CoreBinaryPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(request.ConfigPath);
 
+        EnsureOperationAllowed(isReadOnly: false);
+
         if (!File.Exists(request.CoreBinaryPath))
         {
             throw new CliCommandException(
@@ -83,230 +83,6 @@ internal sealed class LinuxServicePlatform : IServicePlatform
                 $"Core binary not found: {request.CoreBinaryPath}"
             );
         }
-
-        return request.Scope switch
-        {
-            ServiceScope.System => await InstallSystemAsync(request, ct),
-            ServiceScope.User => await InstallUserAsync(request, ct),
-            _ => throw new ArgumentOutOfRangeException(
-                nameof(request),
-                request.Scope,
-                "Unsupported service scope."
-            ),
-        };
-    }
-
-    public async Task RemoveAsync(ServiceScope scope, CancellationToken ct = default)
-    {
-        EnsureScopeOperationAllowed(scope, isReadOnly: false);
-
-        await RunSystemctlAllowFailureAsync(scope, ["stop", UnitName], ct);
-        await RunSystemctlAllowFailureAsync(scope, ["disable", UnitName], ct);
-
-        StoreHelper.TryDeleteFile(GetUnitPath(scope));
-        if (scope == ServiceScope.System)
-        {
-            StoreHelper.TryDeleteFile(_paths.SystemServiceBinaryPath);
-            StoreHelper.TryDeleteFile(_sysusersConfPath);
-        }
-
-        await RunSystemctlAsync(scope, ["daemon-reload"], ct);
-    }
-
-    public async Task StartAsync(
-        ServiceScope scope,
-        TimeSpan timeout,
-        bool noWait,
-        CancellationToken ct = default
-    )
-    {
-        EnsureScopeOperationAllowed(scope, isReadOnly: false);
-
-        await RunSystemctlAsync(scope, ["start", UnitName], ct);
-        if (!noWait)
-        {
-            await WaitForActiveAsync(scope, timeout, ct);
-        }
-    }
-
-    public async Task RestartAsync(
-        ServiceScope scope,
-        TimeSpan timeout,
-        bool noWait,
-        CancellationToken ct = default
-    )
-    {
-        EnsureScopeOperationAllowed(scope, isReadOnly: false);
-
-        await RunSystemctlAsync(scope, ["restart", UnitName], ct);
-        if (!noWait)
-        {
-            await WaitForActiveAsync(scope, timeout, ct);
-        }
-    }
-
-    public async Task StopAsync(
-        ServiceScope scope,
-        TimeSpan timeout,
-        bool noWait,
-        bool force,
-        CancellationToken ct = default
-    )
-    {
-        EnsureScopeOperationAllowed(scope, isReadOnly: false);
-
-        if (force)
-        {
-            await RunSystemctlAllowFailureAsync(
-                scope,
-                ["kill", "--signal=SIGKILL", UnitName],
-                ct
-            );
-            await RunSystemctlAsync(scope, ["stop", UnitName], ct);
-            return;
-        }
-
-        await RunSystemctlAsync(scope, ["stop", UnitName], ct);
-        if (noWait)
-        {
-            return;
-        }
-
-        long startTimestamp = Stopwatch.GetTimestamp();
-        while (true)
-        {
-            Dictionary<string, string> props = await QueryPropertiesAsync(
-                scope,
-                ["ActiveState", "SubState", "MainPID"],
-                ct
-            );
-
-            string activeState = GetProperty(props, "ActiveState");
-            if (IsStoppedState(activeState))
-            {
-                return;
-            }
-
-            if (Stopwatch.GetElapsedTime(startTimestamp) >= timeout)
-            {
-                await RunSystemctlAllowFailureAsync(
-                    scope,
-                    ["kill", "--signal=SIGKILL", UnitName],
-                    ct
-                );
-                throw new CliCommandException(
-                    ExitCodes.Timeout,
-                    $"Timed out after {FormatSeconds(timeout)}s waiting for {UnitName} to stop; sent SIGKILL."
-                );
-            }
-
-            await Task.Delay(_pollInterval, ct);
-        }
-    }
-
-    public async Task<ServiceStatusInfo> GetStatusAsync(
-        ServiceScope scope,
-        CancellationToken ct = default
-    )
-    {
-        EnsureScopeOperationAllowed(scope, isReadOnly: true);
-
-        Dictionary<string, string> props = await QueryPropertiesAsync(
-            scope,
-            [
-                "LoadState",
-                "ActiveState",
-                "SubState",
-                "UnitFileState",
-                "MainPID",
-                "ActiveEnterTimestamp",
-            ],
-            ct
-        );
-
-        string loadState = GetProperty(props, "LoadState");
-        string activeState = GetProperty(props, "ActiveState");
-        string subState = GetProperty(props, "SubState");
-        string unitFileState = GetProperty(props, "UnitFileState");
-        string mainPidRaw = GetProperty(props, "MainPID");
-        string activeEnterRaw = GetProperty(props, "ActiveEnterTimestamp");
-
-        int? mainPid =
-            int.TryParse(mainPidRaw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int pid)
-            && pid > 0
-                ? pid
-                : null;
-
-        string? activeEnterTimestamp = string.IsNullOrWhiteSpace(activeEnterRaw)
-            ? null
-            : activeEnterRaw.Trim();
-
-        bool isInstalled =
-            IsUnitInstalled(scope)
-            || (!string.IsNullOrWhiteSpace(loadState)
-                && !string.Equals(loadState, "not-found", StringComparison.OrdinalIgnoreCase));
-
-        return new ServiceStatusInfo(
-            scope,
-            isInstalled,
-            loadState,
-            activeState,
-            subState,
-            unitFileState,
-            mainPid,
-            activeEnterTimestamp
-        );
-    }
-
-    public Task<int> StreamLogsAsync(
-        ServiceScope scope,
-        bool follow,
-        int lines,
-        CancellationToken ct = default
-    )
-    {
-        EnsureScopeOperationAllowed(scope, isReadOnly: true);
-
-        if (lines < 0)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(lines),
-                lines,
-                "Line count must be non-negative."
-            );
-        }
-
-        List<string> args = [];
-        if (scope == ServiceScope.User)
-        {
-            args.Add("--user");
-        }
-
-        args.Add("-u");
-        args.Add(UnitName);
-        args.Add("-n");
-        args.Add(lines.ToString(CultureInfo.InvariantCulture));
-        if (follow)
-        {
-            args.Add("-f");
-        }
-
-        args.Add("--no-pager");
-
-        return _processPlatform.RunForegroundAsync(
-            "journalctl",
-            args,
-            Environment.CurrentDirectory,
-            ct
-        );
-    }
-
-    private async Task<ServiceInstallOutcome> InstallSystemAsync(
-        ServiceInstallRequest request,
-        CancellationToken ct
-    )
-    {
-        EnsureScopeOperationAllowed(ServiceScope.System, isReadOnly: false);
 
         List<string> warnings = [];
 
@@ -319,6 +95,8 @@ internal sealed class LinuxServicePlatform : IServicePlatform
             Mode0755
         );
 
+        string effectiveConfigPath = MirrorConfig(request.ConfigPath, request.IsConfigDirectory);
+
         bool useDefaultStateDir = string.IsNullOrWhiteSpace(request.StateDirectory);
         string effectiveStateDir = useDefaultStateDir
             ? _paths.SystemDefaultStateDir
@@ -326,7 +104,7 @@ internal sealed class LinuxServicePlatform : IServicePlatform
 
         string unitContent = BuildSystemUnitContent(
             _paths.SystemServiceBinaryPath,
-            request.ConfigPath,
+            effectiveConfigPath,
             request.IsConfigDirectory,
             effectiveStateDir,
             includeStateDirectoryDirective: useDefaultStateDir
@@ -350,69 +128,282 @@ internal sealed class LinuxServicePlatform : IServicePlatform
 
         IReadOnlyList<string> checkWarnings = await ValidateSystemConfigAsync(
             _paths.SystemServiceBinaryPath,
-            request.ConfigPath,
+            effectiveConfigPath,
             request.IsConfigDirectory,
             !useDefaultStateDir ? effectiveStateDir : null,
             ct
         );
         warnings.AddRange(checkWarnings);
 
-        await RunSystemctlAsync(ServiceScope.System, ["daemon-reload"], ct);
+        await RunSystemctlAsync(["daemon-reload"], ct);
         if (request.Enable)
         {
-            await RunSystemctlAsync(ServiceScope.System, ["enable", UnitName], ct);
+            await RunSystemctlAsync(["enable", UnitName], ct);
         }
 
         return new ServiceInstallOutcome(
             _paths.SystemSystemdUnitPath,
             _paths.SystemServiceBinaryPath,
+            effectiveConfigPath,
             effectiveStateDir,
             request.Enable,
             warnings
         );
     }
 
-    private async Task<ServiceInstallOutcome> InstallUserAsync(
-        ServiceInstallRequest request,
-        CancellationToken ct
-    )
+    public async Task RemoveAsync(CancellationToken ct = default)
     {
-        EnsureScopeOperationAllowed(ServiceScope.User, isReadOnly: false);
+        EnsureOperationAllowed(isReadOnly: false);
 
-        List<string> warnings = [];
+        await RunSystemctlAllowFailureAsync(["stop", UnitName], ct);
+        await RunSystemctlAllowFailureAsync(["disable", UnitName], ct);
 
-        string effectiveBinaryPath = request.CoreBinaryPath;
-        string effectiveStateDir = string.IsNullOrWhiteSpace(request.StateDirectory)
-            ? _paths.StateDir
-            : Path.GetFullPath(request.StateDirectory!);
-
-        Directory.CreateDirectory(effectiveStateDir);
-        _processPlatform.EnsureStateDirectoryWritable(effectiveStateDir);
-
-        string unitContent = BuildUserUnitContent(
-            effectiveBinaryPath,
-            request.ConfigPath,
-            request.IsConfigDirectory,
-            effectiveStateDir
-        );
-
-        await WriteTextAtomicAsync(_paths.UserSystemdUnitPath, unitContent, ct: ct);
-
-        await RunSystemctlAsync(ServiceScope.User, ["daemon-reload"], ct);
-        if (request.Enable)
+        StoreHelper.TryDeleteFile(_paths.SystemSystemdUnitPath);
+        StoreHelper.TryDeleteFile(_paths.SystemServiceBinaryPath);
+        StoreHelper.TryDeleteFile(_sysusersConfPath);
+        StoreHelper.TryDeleteDirectory(_paths.SystemConfigDir);
+        if (Path.GetDirectoryName(_paths.SystemConfigDir) is { } parentConfigDir)
         {
-            await RunSystemctlAsync(ServiceScope.User, ["enable", UnitName], ct);
+            TryDeleteDirectoryIfEmpty(parentConfigDir);
         }
 
-        await CheckUserLingerAsync(warnings, ct);
+        await RunSystemctlAsync(["daemon-reload"], ct);
+    }
 
-        return new ServiceInstallOutcome(
-            _paths.UserSystemdUnitPath,
-            effectiveBinaryPath,
-            effectiveStateDir,
-            request.Enable,
-            warnings
+    public async Task StartAsync(
+        TimeSpan timeout,
+        bool noWait,
+        CancellationToken ct = default
+    )
+    {
+        EnsureOperationAllowed(isReadOnly: false);
+
+        await RunSystemctlAsync(["start", UnitName], ct);
+        if (!noWait)
+        {
+            await WaitForActiveAsync(timeout, ct);
+        }
+    }
+
+    public async Task RestartAsync(
+        TimeSpan timeout,
+        bool noWait,
+        CancellationToken ct = default
+    )
+    {
+        EnsureOperationAllowed(isReadOnly: false);
+
+        await RunSystemctlAsync(["restart", UnitName], ct);
+        if (!noWait)
+        {
+            await WaitForActiveAsync(timeout, ct);
+        }
+    }
+
+    public async Task StopAsync(
+        TimeSpan timeout,
+        bool noWait,
+        bool force,
+        CancellationToken ct = default
+    )
+    {
+        EnsureOperationAllowed(isReadOnly: false);
+
+        if (force)
+        {
+            await RunSystemctlAllowFailureAsync(
+                ["kill", "--signal=SIGKILL", UnitName],
+                ct
+            );
+            await RunSystemctlAsync(["stop", UnitName], ct);
+            return;
+        }
+
+        await RunSystemctlAsync(["stop", UnitName], ct);
+        if (noWait)
+        {
+            return;
+        }
+
+        long startTimestamp = Stopwatch.GetTimestamp();
+        while (true)
+        {
+            Dictionary<string, string> props = await QueryPropertiesAsync(
+                ["ActiveState", "SubState", "MainPID"],
+                ct
+            );
+
+            string activeState = GetProperty(props, "ActiveState");
+            if (IsStoppedState(activeState))
+            {
+                return;
+            }
+
+            if (Stopwatch.GetElapsedTime(startTimestamp) >= timeout)
+            {
+                await RunSystemctlAllowFailureAsync(
+                    ["kill", "--signal=SIGKILL", UnitName],
+                    ct
+                );
+                throw new CliCommandException(
+                    ExitCodes.Timeout,
+                    $"Timed out after {FormatSeconds(timeout)}s waiting for {UnitName} to stop; sent SIGKILL."
+                );
+            }
+
+            await Task.Delay(_pollInterval, ct);
+        }
+    }
+
+    public async Task<ServiceStatusInfo> GetStatusAsync(
+        CancellationToken ct = default
+    )
+    {
+        EnsureOperationAllowed(isReadOnly: true);
+
+        Dictionary<string, string> props = await QueryPropertiesAsync(
+            [
+                "LoadState",
+                "ActiveState",
+                "SubState",
+                "UnitFileState",
+                "MainPID",
+                "ActiveEnterTimestamp",
+                "NRestarts",
+            ],
+            ct
         );
+
+        string loadState = GetProperty(props, "LoadState");
+        string activeState = GetProperty(props, "ActiveState");
+        string subState = GetProperty(props, "SubState");
+        string unitFileState = GetProperty(props, "UnitFileState");
+        string mainPidRaw = GetProperty(props, "MainPID");
+        string activeEnterRaw = GetProperty(props, "ActiveEnterTimestamp");
+        string nRestartsRaw = GetProperty(props, "NRestarts");
+
+        int? mainPid =
+            int.TryParse(mainPidRaw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int pid)
+            && pid > 0
+                ? pid
+                : null;
+
+        string? activeEnterTimestamp = string.IsNullOrWhiteSpace(activeEnterRaw)
+            ? null
+            : activeEnterRaw.Trim();
+
+        int restartCount =
+            int.TryParse(nRestartsRaw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int restarts)
+            && restarts > 0
+                ? restarts
+                : 0;
+
+        bool isInstalled =
+            IsUnitInstalled()
+            || (!string.IsNullOrWhiteSpace(loadState)
+                && !string.Equals(loadState, "not-found", StringComparison.OrdinalIgnoreCase));
+
+        return new ServiceStatusInfo(
+            isInstalled,
+            loadState,
+            activeState,
+            subState,
+            unitFileState,
+            mainPid,
+            activeEnterTimestamp,
+            restartCount
+        );
+    }
+
+    public Task<int> StreamLogsAsync(
+        bool follow,
+        int lines,
+        CancellationToken ct = default
+    )
+    {
+        EnsureOperationAllowed(isReadOnly: true);
+
+        if (lines < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(lines),
+                lines,
+                "Line count must be non-negative."
+            );
+        }
+
+        List<string> args =
+        [
+            "-u",
+            UnitName,
+            "-n",
+            lines.ToString(CultureInfo.InvariantCulture),
+        ];
+
+        if (follow)
+        {
+            args.Add("-f");
+        }
+
+        args.Add("--no-pager");
+
+        return _processPlatform.RunForegroundAsync(
+            "journalctl",
+            args,
+            Environment.CurrentDirectory,
+            ct
+        );
+    }
+
+    private string MirrorConfig(string sourcePath, bool isConfigDirectory)
+    {
+        if (Directory.Exists(_paths.SystemConfigDir))
+        {
+            Directory.Delete(_paths.SystemConfigDir, recursive: true);
+        }
+
+        if (Path.GetDirectoryName(_paths.SystemConfigDir) is { } parentDir
+            && !Directory.Exists(parentDir))
+        {
+            StoreHelper.EnsureDirectory(parentDir, Mode0755);
+        }
+
+        StoreHelper.EnsureDirectory(_paths.SystemConfigDir, Mode0755);
+
+        if (!isConfigDirectory)
+        {
+            string destinationFile = Path.Combine(_paths.SystemConfigDir, Path.GetFileName(sourcePath));
+            StoreHelper.CopyReplace(sourcePath, destinationFile, Mode0644, Mode0755);
+            return destinationFile;
+        }
+
+        if (!Directory.Exists(sourcePath))
+        {
+            throw new CliCommandException(
+                ExitCodes.GeneralError,
+                $"Configuration directory not found: {sourcePath}"
+            );
+        }
+
+        CopyDirectoryMirror(sourcePath, _paths.SystemConfigDir);
+        return _paths.SystemConfigDir;
+    }
+
+    private static void CopyDirectoryMirror(string sourceDir, string destDir)
+    {
+        StoreHelper.EnsureDirectory(destDir, Mode0755);
+
+        foreach (string sourceFile in Directory.GetFiles(sourceDir))
+        {
+            string destFile = Path.Combine(destDir, Path.GetFileName(sourceFile));
+            StoreHelper.CopyReplace(sourceFile, destFile, Mode0644, Mode0755);
+        }
+
+        foreach (string subDir in Directory.GetDirectories(sourceDir))
+        {
+            string destSubDir = Path.Combine(destDir, Path.GetFileName(subDir));
+            CopyDirectoryMirror(subDir, destSubDir);
+        }
     }
 
     private async Task EnsureSystemServiceUserAsync(CancellationToken ct)
@@ -496,38 +487,7 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         }
     }
 
-    private async Task CheckUserLingerAsync(List<string> warnings, CancellationToken ct)
-    {
-        string? user = _getCurrentUser();
-        if (string.IsNullOrWhiteSpace(user))
-        {
-            return;
-        }
-
-        ProcessResult? result = await RunOptionalProcessAsync(
-            "loginctl",
-            ["show-user", user, "-p", "Linger"],
-            ct
-        );
-        if (result is null || result.ExitCode != 0)
-        {
-            return;
-        }
-
-        foreach (string line in result.StandardOutput.Split('\n'))
-        {
-            if (string.Equals(line.Trim(), "Linger=no", StringComparison.OrdinalIgnoreCase))
-            {
-                warnings.Add(
-                    $"User lingering is disabled (Linger=no) for '{user}'. The user service will stop on logout; run 'sudo loginctl enable-linger {user}' to keep it running."
-                );
-                break;
-            }
-        }
-    }
-
     private async Task WaitForActiveAsync(
-        ServiceScope scope,
         TimeSpan timeout,
         CancellationToken ct
     )
@@ -536,33 +496,47 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         while (true)
         {
             Dictionary<string, string> props = await QueryPropertiesAsync(
-                scope,
-                ["ActiveState", "SubState", "MainPID"],
+                ["ActiveState", "SubState", "MainPID", "NRestarts"],
                 ct
             );
 
             string activeState = GetProperty(props, "ActiveState");
             string subState = GetProperty(props, "SubState");
+            string nRestartsRaw = GetProperty(props, "NRestarts");
+            int.TryParse(nRestartsRaw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int nRestarts);
 
             if (string.Equals(activeState, "active", StringComparison.OrdinalIgnoreCase)
-                && string.Equals(subState, "running", StringComparison.OrdinalIgnoreCase))
+                && string.Equals(subState, "running", StringComparison.OrdinalIgnoreCase)
+                && nRestarts == 0)
             {
                 return;
             }
 
-            if (string.Equals(activeState, "failed", StringComparison.OrdinalIgnoreCase))
+            bool isFailed = string.Equals(activeState, "failed", StringComparison.OrdinalIgnoreCase);
+            bool isAutoRestart =
+                string.Equals(activeState, "activating", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(subState, "auto-restart", StringComparison.OrdinalIgnoreCase);
+
+            if (isFailed || isAutoRestart || nRestarts > 0)
             {
+                string? logs = await TryGetRecentJournalLogsAsync(ct);
+                string message = isFailed
+                    ? $"Service {UnitName} entered failed state (SubState={subState})."
+                    : $"Service {UnitName} crashed or restarted during startup (ActiveState={activeState}, SubState={subState}, NRestarts={nRestarts}).";
                 throw new CliCommandException(
                     ExitCodes.GeneralError,
-                    $"Service {UnitName} entered failed state (SubState={subState})."
+                    message,
+                    logs
                 );
             }
 
             if (Stopwatch.GetElapsedTime(startTimestamp) >= timeout)
             {
+                string? logs = await TryGetRecentJournalLogsAsync(ct);
                 throw new CliCommandException(
                     ExitCodes.Timeout,
-                    $"Timed out after {FormatSeconds(timeout)}s waiting for {UnitName} to reach active/running (last state: {activeState}/{subState})."
+                    $"Timed out after {FormatSeconds(timeout)}s waiting for {UnitName} to reach active/running (last state: {activeState}/{subState}).",
+                    logs
                 );
             }
 
@@ -570,8 +544,23 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         }
     }
 
+    private async Task<string?> TryGetRecentJournalLogsAsync(CancellationToken ct)
+    {
+        ProcessResult? result = await RunOptionalProcessAsync(
+            "journalctl",
+            ["-u", UnitName, "-n", CrashLogLines.ToString(CultureInfo.InvariantCulture), "--no-pager"],
+            ct
+        );
+
+        if (result is null || result.ExitCode != 0 || string.IsNullOrWhiteSpace(result.StandardOutput))
+        {
+            return null;
+        }
+
+        return result.StandardOutput.Trim();
+    }
+
     private async Task<Dictionary<string, string>> QueryPropertiesAsync(
-        ServiceScope scope,
         IReadOnlyList<string> propertyNames,
         CancellationToken ct
     )
@@ -583,7 +572,7 @@ internal sealed class LinuxServicePlatform : IServicePlatform
             args.Add(property);
         }
 
-        ProcessResult result = await RunSystemctlAsync(scope, args, ct);
+        ProcessResult result = await RunSystemctlAsync(args, ct);
         Dictionary<string, string> properties = new(StringComparer.OrdinalIgnoreCase);
         foreach (string rawLine in result.StandardOutput.Split('\n'))
         {
@@ -608,12 +597,11 @@ internal sealed class LinuxServicePlatform : IServicePlatform
     }
 
     private async Task<ProcessResult> RunSystemctlAsync(
-        ServiceScope scope,
         IReadOnlyList<string> subArguments,
         CancellationToken ct
     )
     {
-        ProcessResult result = await RunSystemctlAllowFailureAsync(scope, subArguments, ct);
+        ProcessResult result = await RunSystemctlAllowFailureAsync(subArguments, ct);
         if (result.ExitCode != 0)
         {
             string details = FirstNonEmpty(result.StandardError, result.StandardOutput);
@@ -627,17 +615,10 @@ internal sealed class LinuxServicePlatform : IServicePlatform
     }
 
     private Task<ProcessResult> RunSystemctlAllowFailureAsync(
-        ServiceScope scope,
         IReadOnlyList<string> subArguments,
         CancellationToken ct
-    )
-    {
-        List<string> args = scope == ServiceScope.User
-            ? ["--user", .. subArguments]
-            : [.. subArguments];
-
-        return _processRunner.RunAsync("systemctl", args, ct: ct);
-    }
+    ) =>
+        _processRunner.RunAsync("systemctl", subArguments, ct: ct);
 
     private async Task<ProcessResult?> RunOptionalProcessAsync(
         string programName,
@@ -655,43 +636,15 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         }
     }
 
-    private void EnsureScopeOperationAllowed(ServiceScope scope, bool isReadOnly)
+    private void EnsureOperationAllowed(bool isReadOnly)
     {
-        switch (scope)
+        if (!isReadOnly && !_isPrivilegedProcess())
         {
-            case ServiceScope.System:
-                if (!isReadOnly && !_isPrivilegedProcess())
-                {
-                    throw new UnauthorizedAccessException(
-                        "System service management requires root privileges. Re-run with sudo."
-                    );
-                }
-                break;
-
-            case ServiceScope.User:
-                _processPlatform.EnsureNotSudoInvocation();
-                break;
-
-            default:
-                throw new ArgumentOutOfRangeException(
-                    nameof(scope),
-                    scope,
-                    "Unsupported service scope."
-                );
+            throw new UnauthorizedAccessException(
+                "System service management requires root privileges. Re-run with sudo."
+            );
         }
     }
-
-    private string GetUnitPath(ServiceScope scope) =>
-        scope switch
-        {
-            ServiceScope.System => _paths.SystemSystemdUnitPath,
-            ServiceScope.User => _paths.UserSystemdUnitPath,
-            _ => throw new ArgumentOutOfRangeException(
-                nameof(scope),
-                scope,
-                "Unsupported service scope."
-            ),
-        };
 
     internal static string BuildSystemUnitContent(
         string binaryPath,
@@ -711,8 +664,12 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         sb.AppendLine("[Service]");
         sb.AppendLine("Type=simple");
         sb.AppendLine($"User={ServiceUserName}");
-        sb.AppendLine("AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE");
-        sb.AppendLine("CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE");
+        sb.AppendLine(
+            "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH"
+        );
+        sb.AppendLine(
+            "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH"
+        );
         sb.AppendLine("NoNewPrivileges=yes");
         if (includeStateDirectoryDirective)
         {
@@ -726,33 +683,6 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         sb.AppendLine();
         sb.AppendLine("[Install]");
         sb.AppendLine("WantedBy=multi-user.target");
-        return sb.ToString();
-    }
-
-    internal static string BuildUserUnitContent(
-        string binaryPath,
-        string configPath,
-        bool isConfigDirectory,
-        string stateDirectory
-    )
-    {
-        string configFlag = isConfigDirectory ? "-C" : "-c";
-        var sb = new StringBuilder();
-        sb.AppendLine("[Unit]");
-        sb.AppendLine("Description=Sheath sing-box user service");
-        sb.AppendLine("After=network-online.target nss-lookup.target");
-        sb.AppendLine("Wants=network-online.target");
-        sb.AppendLine();
-        sb.AppendLine("[Service]");
-        sb.AppendLine("Type=simple");
-        sb.AppendLine(
-            $"ExecStart={FormatSystemdArg(binaryPath)} run {configFlag} {FormatSystemdArg(configPath)} -D {FormatSystemdArg(stateDirectory)}"
-        );
-        sb.AppendLine("Restart=on-failure");
-        sb.AppendLine("RestartSec=5s");
-        sb.AppendLine();
-        sb.AppendLine("[Install]");
-        sb.AppendLine("WantedBy=default.target");
         return sb.ToString();
     }
 
@@ -858,6 +788,23 @@ internal sealed class LinuxServicePlatform : IServicePlatform
                 $"State directory '{stateDir}' is not writable or traversable by service user '{ServiceUserName}'.",
                 $"Ensure '{ServiceUserName}' has execute (x) permission on parent directories and write (w) permission on '{stateDir}'."
             );
+        }
+    }
+
+    private static void TryDeleteDirectoryIfEmpty(string directoryPath)
+    {
+        try
+        {
+            if (Directory.Exists(directoryPath) && !Directory.EnumerateFileSystemEntries(directoryPath).Any())
+            {
+                Directory.Delete(directoryPath, recursive: false);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
         }
     }
 

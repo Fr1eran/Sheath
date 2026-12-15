@@ -22,8 +22,8 @@ public sealed class ServiceManagerTests : IDisposable
             systemScopeLibDir: Path.Combine(_tempRoot, "sys-lib"),
             systemSystemdUnitPath: Path.Combine(_tempRoot, "etc-systemd", "sheath.service"),
             systemDefaultStateDir: Path.Combine(_tempRoot, "var-lib-sheath"),
-            userSystemdUnitPath: Path.Combine(_tempRoot, "user-systemd", "sheath.service"),
-            systemScopeLibexecDir: Path.Combine(_tempRoot, "sys-libexec")
+            systemScopeLibexecDir: Path.Combine(_tempRoot, "sys-libexec"),
+            systemConfigDir: Path.Combine(_tempRoot, "etc-sheath", "config")
         );
     }
 
@@ -58,89 +58,6 @@ public sealed class ServiceManagerTests : IDisposable
     }
 
     [Fact]
-    public async Task InstallAsync_DefaultsToUserForNonPrivileged_AndSystemForDirectRoot()
-    {
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        (string binaryPath, _) = await SeedManagedCoreAsync(_paths, "1.14.5", ct);
-        string configPath = await CreateConfigFileAsync("config.json", ct);
-
-        var userPlatform = new FakeServicePlatform();
-        var userManager = CreateManager(
-            userPlatform,
-            processPlatform: new FakeProcessPlatform(isSudo: false),
-            isPrivilegedProcess: () => false
-        );
-
-        ServiceInstallResult userResult = await userManager.InstallAsync(
-            new ServiceInstallCommandRequest(ConfigFilePath: configPath),
-            ct
-        );
-        Assert.Equal(ServiceScope.User, userResult.Scope);
-        Assert.Equal(binaryPath, userPlatform.LastInstallRequest?.CoreBinaryPath);
-        Assert.True(userPlatform.LastInstallRequest?.Enable);
-
-        var rootPlatform = new FakeServicePlatform();
-        var rootManager = CreateManager(
-            rootPlatform,
-            processPlatform: new FakeProcessPlatform(isSudo: false),
-            isPrivilegedProcess: () => true
-        );
-
-        ServiceInstallResult rootResult = await rootManager.InstallAsync(
-            new ServiceInstallCommandRequest(ConfigFilePath: configPath, NoEnable: true),
-            ct
-        );
-        Assert.Equal(ServiceScope.System, rootResult.Scope);
-        Assert.False(rootPlatform.LastInstallRequest?.Enable);
-    }
-
-    [Fact]
-    public async Task InstallAsync_UserScopeUnderSudo_ThrowsExitCode4()
-    {
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        string configPath = await CreateConfigFileAsync("config.json", ct);
-
-        var platform = new FakeServicePlatform();
-        var manager = CreateManager(
-            platform,
-            processPlatform: new FakeProcessPlatform(isSudo: true),
-            isPrivilegedProcess: () => true
-        );
-
-        CliCommandException ex = await Assert.ThrowsAsync<CliCommandException>(() =>
-            manager.InstallAsync(
-                new ServiceInstallCommandRequest(ConfigFilePath: configPath, Scope: ServiceScope.User),
-                ct
-            )
-        );
-
-        Assert.Equal(ExitCodes.PermissionDenied, ex.ExitCode);
-        Assert.Empty(platform.Calls);
-    }
-
-    [Fact]
-    public async Task StartAsync_UserScopeUnderSudo_ThrowsExitCode4BeforeServiceUnavailable()
-    {
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        var platform = new FakeServicePlatform();
-        var manager = CreateManager(
-            platform,
-            processPlatform: new FakeProcessPlatform(isSudo: true),
-            isPrivilegedProcess: () => true
-        );
-
-        CliCommandException ex = await Assert.ThrowsAsync<CliCommandException>(() =>
-            manager.StartAsync(
-                ServiceScope.User,
-                TimeSpan.FromSeconds(5),
-                noWait: false,
-                ct
-            )
-        );
-        Assert.Equal(ExitCodes.PermissionDenied, ex.ExitCode);
-    }
-
-    [Fact]
     public async Task InstallAsync_ConfigCheckFails_ThrowsExitCode3WithoutInstallingOrSavingManifest()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -157,11 +74,11 @@ public sealed class ServiceManagerTests : IDisposable
 
         Assert.Equal(ExitCodes.ConfigCheckFailed, ex.ExitCode);
         Assert.Empty(platform.Calls);
-        Assert.False(File.Exists(_paths.UserServiceManifestPath));
+        Assert.False(File.Exists(_paths.SystemServiceManifestPath));
     }
 
     [Fact]
-    public async Task InstallAsync_UnderSudoSystemScope_ResolvesCallerPathsAndSavesManifest()
+    public async Task InstallAsync_UnderSudo_ResolvesCallerPathsAndSavesEffectiveConfigPath()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         var callerPaths = new SheathPaths(
@@ -170,68 +87,61 @@ public sealed class ServiceManagerTests : IDisposable
         );
         (string callerBinary, string callerSha) = await SeedManagedCoreAsync(callerPaths, "1.14.6", ct);
         string configPath = await CreateConfigFileAsync("system.json", ct);
+        string mirroredPath = Path.Combine(_paths.SystemConfigDir, "system.json");
 
-        var platform = new FakeServicePlatform();
+        var platform = new FakeServicePlatform { EffectiveConfigPathOverride = mirroredPath };
         var manager = CreateManager(
             platform,
-            processPlatform: new FakeProcessPlatform(isSudo: true, callerPaths: callerPaths),
-            isPrivilegedProcess: () => true
+            processPlatform: new FakeProcessPlatform(isSudo: true, callerPaths: callerPaths)
         );
 
         ServiceInstallResult result = await manager.InstallAsync(
-            new ServiceInstallCommandRequest(ConfigFilePath: configPath, Scope: ServiceScope.System),
+            new ServiceInstallCommandRequest(ConfigFilePath: configPath, NoEnable: true),
             ct
         );
 
-        Assert.Equal(ServiceScope.System, result.Scope);
         Assert.Equal(callerBinary, platform.LastInstallRequest?.CoreBinaryPath);
+        Assert.False(platform.LastInstallRequest?.Enable);
         Assert.Equal(callerSha, result.CoreSha256);
+        Assert.Equal(mirroredPath, result.ConfigPath);
 
         var store = new ServiceManifestStore(_paths);
-        ServiceManifestDto? saved = await store.LoadAsync(ServiceScope.System, ct);
+        ServiceManifestDto? saved = await store.LoadAsync(ct);
         Assert.NotNull(saved);
         Assert.Equal("1.14.6", saved.CoreVersion);
         Assert.Equal(callerSha, saved.CoreSha256);
-        Assert.Equal(configPath, saved.ConfigPath);
+        Assert.Equal(mirroredPath, saved.ConfigPath);
     }
 
     [Fact]
-    public async Task ScopeResolution_ExplicitMissing_NeitherInstalled_BothInstalled_AndAutoDetect()
+    public async Task Operations_WhenNotInstalled_ThrowServiceUnavailable()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         var platform = new FakeServicePlatform();
         var manager = CreateManager(platform);
 
-        CliCommandException missingExplicit = await Assert.ThrowsAsync<CliCommandException>(() =>
-            manager.StopAsync(ServiceScope.User, TimeSpan.FromSeconds(5), false, false, ct)
+        CliCommandException stopEx = await Assert.ThrowsAsync<CliCommandException>(() =>
+            manager.StopAsync(TimeSpan.FromSeconds(5), false, false, ct)
         );
-        Assert.Equal(ExitCodes.ServiceUnavailable, missingExplicit.ExitCode);
+        Assert.Equal(ExitCodes.ServiceUnavailable, stopEx.ExitCode);
 
-        CliCommandException neitherInstalled = await Assert.ThrowsAsync<CliCommandException>(() =>
-            manager.StopAsync(null, TimeSpan.FromSeconds(5), false, false, ct)
+        CliCommandException removeEx = await Assert.ThrowsAsync<CliCommandException>(() =>
+            manager.RemoveAsync(ct)
         );
-        Assert.Equal(ExitCodes.ServiceUnavailable, neitherInstalled.ExitCode);
+        Assert.Equal(ExitCodes.ServiceUnavailable, removeEx.ExitCode);
 
-        platform.SetInstalled(ServiceScope.User, true);
-        ServiceControlResult autoDetected = await manager.StopAsync(
-            null,
+        platform.SetInstalled(true);
+        await manager.StopAsync(
             TimeSpan.FromSeconds(10),
             noWait: true,
             force: true,
             ct
         );
-        Assert.Equal(ServiceScope.User, autoDetected.Scope);
-        Assert.Contains("stop:User:10:True:True", platform.Calls);
-
-        platform.SetInstalled(ServiceScope.System, true);
-        CliCommandException conflict = await Assert.ThrowsAsync<CliCommandException>(() =>
-            manager.StopAsync(null, TimeSpan.FromSeconds(5), false, false, ct)
-        );
-        Assert.Equal(ExitCodes.InvalidArguments, conflict.ExitCode);
+        Assert.Contains("stop:10:True:True", platform.Calls);
     }
 
     [Fact]
-    public async Task StartAndRestart_ConfigCheckFailure_ThrowsExitCode3WithoutCallingPlatform()
+    public async Task StartAndRestart_ValidateSystemConfigFailure_ThrowsExitCode3()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         (string binaryPath, string sha) = await SeedManagedCoreAsync(_paths, "1.14.5", ct);
@@ -239,35 +149,36 @@ public sealed class ServiceManagerTests : IDisposable
         Directory.CreateDirectory(configDir);
 
         var platform = new FakeServicePlatform();
-        platform.SetInstalled(ServiceScope.User, true);
+        platform.SetInstalled(true);
         await new ServiceManifestStore(_paths).SaveAsync(
             new ServiceManifestDto
             {
-                Scope = ServiceScope.User,
                 CoreVersion = "1.14.5",
                 CoreSha256 = sha,
                 CoreBinaryPath = binaryPath,
                 ConfigPath = configDir,
                 IsConfigDirectory = true,
-                WorkingDirectory = _paths.StateDir,
+                WorkingDirectory = _paths.SystemDefaultStateDir,
                 InstalledAtUtc = DateTimeOffset.UtcNow,
             },
             ct
         );
 
         var runner = new FakeProcessRunner(new ProcessResult(1, string.Empty, "check failed"));
+        platform.ValidateWarnings = ["runuser missing"];
         var manager = CreateManager(platform, runner: runner);
 
         CliCommandException startEx = await Assert.ThrowsAsync<CliCommandException>(() =>
-            manager.StartAsync(null, TimeSpan.FromSeconds(30), false, ct)
+            manager.StartAsync(TimeSpan.FromSeconds(30), false, ct)
         );
         Assert.Equal(ExitCodes.ConfigCheckFailed, startEx.ExitCode);
 
         CliCommandException restartEx = await Assert.ThrowsAsync<CliCommandException>(() =>
-            manager.RestartAsync(null, TimeSpan.FromSeconds(30), false, ct)
+            manager.RestartAsync(TimeSpan.FromSeconds(30), false, ct)
         );
         Assert.Equal(ExitCodes.ConfigCheckFailed, restartEx.ExitCode);
-        Assert.Empty(platform.Calls);
+        Assert.DoesNotContain(platform.Calls, c => c.StartsWith("start:", StringComparison.Ordinal));
+        Assert.DoesNotContain(platform.Calls, c => c.StartsWith("restart:", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -279,11 +190,10 @@ public sealed class ServiceManagerTests : IDisposable
         string configPath = await CreateConfigFileAsync("config.json", ct);
 
         var platform = new FakeServicePlatform();
-        platform.SetInstalled(ServiceScope.System, true);
+        platform.SetInstalled(true);
         await new ServiceManifestStore(_paths).SaveAsync(
             new ServiceManifestDto
             {
-                Scope = ServiceScope.System,
                 CoreVersion = "1.14.5",
                 CoreSha256 = oldSha,
                 CoreBinaryPath = oldBinary,
@@ -298,7 +208,6 @@ public sealed class ServiceManagerTests : IDisposable
         var manager = CreateManager(platform);
 
         ServiceControlResult startResult = await manager.StartAsync(
-            ServiceScope.System,
             TimeSpan.FromSeconds(15),
             noWait: false,
             ct
@@ -307,99 +216,56 @@ public sealed class ServiceManagerTests : IDisposable
         Assert.Contains("Core drift detected", startResult.Drift.WarningMessage, StringComparison.Ordinal);
 
         ServiceControlResult restartResult = await manager.RestartAsync(
-            ServiceScope.System,
             TimeSpan.FromSeconds(15),
             noWait: true,
             ct
         );
         Assert.NotNull(restartResult.Drift);
 
-        ServiceStatusResult statusResult = await manager.GetStatusAsync(ServiceScope.System, ct);
+        ServiceStatusResult statusResult = await manager.GetStatusAsync(ct);
         Assert.NotNull(statusResult.Drift);
         Assert.Equal("1.14.6", statusResult.Drift.ActiveCoreVersion);
         Assert.Equal("active", statusResult.Status.ActiveState);
     }
 
     [Fact]
-    public async Task RemoveAsync_CallsPlatformAndDeletesManifest()
+    public async Task RemoveAsync_CallsPlatformDeletesManifestAndCleansEmptyConfigDirs()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         (string binaryPath, string sha) = await SeedManagedCoreAsync(_paths, "1.14.5", ct);
         string configPath = await CreateConfigFileAsync("config.json", ct);
+        Directory.CreateDirectory(_paths.SystemConfigDir);
 
         var platform = new FakeServicePlatform();
-        platform.SetInstalled(ServiceScope.User, true);
+        platform.SetInstalled(true);
         var manifestStore = new ServiceManifestStore(_paths);
         await manifestStore.SaveAsync(
             new ServiceManifestDto
             {
-                Scope = ServiceScope.User,
                 CoreVersion = "1.14.5",
                 CoreSha256 = sha,
                 CoreBinaryPath = binaryPath,
                 ConfigPath = configPath,
                 IsConfigDirectory = false,
-                WorkingDirectory = _paths.StateDir,
+                WorkingDirectory = _paths.SystemDefaultStateDir,
                 InstalledAtUtc = DateTimeOffset.UtcNow,
             },
             ct
         );
 
         var manager = CreateManager(platform);
-        ServiceScope removed = await manager.RemoveAsync(null, ct);
+        await manager.RemoveAsync(ct);
 
-        Assert.Equal(ServiceScope.User, removed);
-        Assert.Contains("remove:User", platform.Calls);
-        Assert.False(File.Exists(_paths.UserServiceManifestPath));
-    }
-
-    [Fact]
-    public async Task CoreManagerCleanupAsync_ProtectsVersionReferencedByUserService()
-    {
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        await SeedManagedCoreAsync(_paths, "1.14.0", ct);
-        (string svcBin, string svcSha) = await SeedManagedCoreAsync(_paths, "1.14.1", ct);
-        await SeedManagedCoreAsync(_paths, "1.14.2", ct);
-
-        await new ServiceManifestStore(_paths).SaveAsync(
-            new ServiceManifestDto
-            {
-                Scope = ServiceScope.User,
-                CoreVersion = "1.14.1",
-                CoreSha256 = svcSha,
-                CoreBinaryPath = svcBin,
-                ConfigPath = Path.Combine(_tempRoot, "config.json"),
-                IsConfigDirectory = false,
-                WorkingDirectory = _paths.StateDir,
-                InstalledAtUtc = DateTimeOffset.UtcNow,
-            },
-            ct
-        );
-
-        var coreManager = new CoreManager(
-            _paths,
-            new CoreStore(_paths),
-            new SettingsStore(_paths),
-            new CoreInspector(new FakeProcessRunner(new ProcessResult(0, string.Empty, string.Empty)))
-        );
-
-        CoreCleanupResult preview = await coreManager.CleanupAsync(dryRun: true, ct);
-        Assert.Equal(["1.14.0"], preview.PlannedVersions);
-        Assert.Equal(["1.14.1"], preview.SkippedVersions);
-
-        CoreCleanupResult cleanup = await coreManager.CleanupAsync(dryRun: false, ct);
-        Assert.Equal(["1.14.0"], cleanup.RemovedVersions);
-        Assert.Equal(["1.14.1"], cleanup.SkippedVersions);
-        Assert.True(Directory.Exists(_paths.GetCoreVersionDir("1.14.1")));
-        Assert.False(Directory.Exists(_paths.GetCoreVersionDir("1.14.0")));
-        Assert.True(Directory.Exists(_paths.GetCoreVersionDir("1.14.2")));
+        Assert.Contains("remove", platform.Calls);
+        Assert.False(File.Exists(_paths.SystemServiceManifestPath));
+        Assert.False(Directory.Exists(_paths.SystemConfigDir));
+        Assert.False(Directory.Exists(Path.GetDirectoryName(_paths.SystemConfigDir)!));
     }
 
     private ServiceManager CreateManager(
         FakeServicePlatform platform,
         IProcessRunner? runner = null,
-        IProcessPlatform? processPlatform = null,
-        Func<bool>? isPrivilegedProcess = null
+        IProcessPlatform? processPlatform = null
     )
     {
         IProcessRunner effectiveRunner =
@@ -410,8 +276,7 @@ public sealed class ServiceManagerTests : IDisposable
             platform,
             new ServiceManifestStore(_paths),
             new SingBoxConfigChecker(effectiveRunner),
-            new CoreLocator(_paths, pathOverride: string.Empty, defaultCandidatesOverride: []),
-            isPrivilegedProcess
+            new CoreLocator(_paths, pathOverride: string.Empty, defaultCandidatesOverride: [])
         );
     }
 
@@ -482,26 +347,30 @@ internal sealed class FakeProcessPlatform(bool isSudo, SheathPaths? callerPaths 
 
 internal sealed class FakeServicePlatform : IServicePlatform
 {
-    private readonly HashSet<ServiceScope> _installed = [];
+    private bool _installed;
     public List<string> Calls { get; } = [];
     public ServiceInstallRequest? LastInstallRequest { get; private set; }
     public IReadOnlyList<string> InstallWarnings { get; set; } = [];
+    public IReadOnlyList<string> ValidateWarnings { get; set; } = [];
+    public string? EffectiveConfigPathOverride { get; set; }
+    public int RestartCount { get; set; }
     public int LogsExitCode { get; set; }
 
-    public bool IsUnitInstalled(ServiceScope scope) => _installed.Contains(scope);
+    public bool IsUnitInstalled() => _installed;
 
     public Task<ServiceInstallOutcome> InstallAsync(
         ServiceInstallRequest request,
         CancellationToken ct = default
     )
     {
-        Calls.Add($"install:{request.Scope}");
+        Calls.Add("install");
         LastInstallRequest = request;
-        _installed.Add(request.Scope);
+        _installed = true;
         return Task.FromResult(
             new ServiceInstallOutcome(
-                UnitFilePath: $"/tmp/{request.Scope}/sheath.service",
+                UnitFilePath: "/tmp/system/sheath.service",
                 EffectiveBinaryPath: request.CoreBinaryPath,
+                EffectiveConfigPath: EffectiveConfigPathOverride ?? request.ConfigPath,
                 EffectiveStateDirectory: request.StateDirectory ?? "/tmp/state",
                 Enabled: request.Enable,
                 Warnings: InstallWarnings
@@ -509,72 +378,68 @@ internal sealed class FakeServicePlatform : IServicePlatform
         );
     }
 
-    public Task RemoveAsync(ServiceScope scope, CancellationToken ct = default)
+    public Task RemoveAsync(CancellationToken ct = default)
     {
-        Calls.Add($"remove:{scope}");
-        _installed.Remove(scope);
+        Calls.Add("remove");
+        _installed = false;
         return Task.CompletedTask;
     }
 
     public Task StartAsync(
-        ServiceScope scope,
         TimeSpan timeout,
         bool noWait,
         CancellationToken ct = default
     )
     {
-        Calls.Add($"start:{scope}:{(int)timeout.TotalSeconds}:{noWait}");
+        Calls.Add($"start:{(int)timeout.TotalSeconds}:{noWait}");
         return Task.CompletedTask;
     }
 
     public Task StopAsync(
-        ServiceScope scope,
         TimeSpan timeout,
         bool noWait,
         bool force,
         CancellationToken ct = default
     )
     {
-        Calls.Add($"stop:{scope}:{(int)timeout.TotalSeconds}:{noWait}:{force}");
+        Calls.Add($"stop:{(int)timeout.TotalSeconds}:{noWait}:{force}");
         return Task.CompletedTask;
     }
 
     public Task RestartAsync(
-        ServiceScope scope,
         TimeSpan timeout,
         bool noWait,
         CancellationToken ct = default
     )
     {
-        Calls.Add($"restart:{scope}:{(int)timeout.TotalSeconds}:{noWait}");
+        Calls.Add($"restart:{(int)timeout.TotalSeconds}:{noWait}");
         return Task.CompletedTask;
     }
 
-    public Task<ServiceStatusInfo> GetStatusAsync(ServiceScope scope, CancellationToken ct = default)
+    public Task<ServiceStatusInfo> GetStatusAsync(CancellationToken ct = default)
     {
-        Calls.Add($"status:{scope}");
+        Calls.Add("status");
         return Task.FromResult(
             new ServiceStatusInfo(
-                scope,
-                _installed.Contains(scope),
+                _installed,
                 "loaded",
                 "active",
                 "running",
                 "enabled",
                 4242,
-                "2026-12-15 10:00:00 UTC"
+                "2026-12-15 10:00:00 UTC",
+                RestartCount
             )
         );
     }
 
     public Task<int> StreamLogsAsync(
-        ServiceScope scope,
         bool follow,
         int lines,
         CancellationToken ct = default
     )
     {
-        Calls.Add($"logs:{scope}:{follow}:{lines}");
+        Calls.Add($"logs:{follow}:{lines}");
         return Task.FromResult(LogsExitCode);
     }
 
@@ -587,18 +452,8 @@ internal sealed class FakeServicePlatform : IServicePlatform
     )
     {
         Calls.Add($"validate:{coreBinaryPath}");
-        return Task.FromResult<IReadOnlyList<string>>([]);
+        return Task.FromResult(ValidateWarnings);
     }
 
-    public void SetInstalled(ServiceScope scope, bool installed)
-    {
-        if (installed)
-        {
-            _installed.Add(scope);
-        }
-        else
-        {
-            _installed.Remove(scope);
-        }
-    }
+    public void SetInstalled(bool installed) => _installed = installed;
 }

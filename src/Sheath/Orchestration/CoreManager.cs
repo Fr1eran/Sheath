@@ -52,13 +52,10 @@ internal sealed class CoreManager(
     CoreStore coreStore,
     SettingsStore settingsStore,
     CoreInspector inspector,
-    CoreLocator? coreLocator = null,
-    ServiceManifestStore? serviceManifestStore = null
+    CoreLocator? coreLocator = null
 )
 {
     private readonly CoreLocator _coreLocator = coreLocator ?? new CoreLocator(paths);
-    private readonly ServiceManifestStore _serviceManifestStore =
-        serviceManifestStore ?? new ServiceManifestStore(paths);
 
     internal static string NormalizeVersion(string rawVersion) =>
         rawVersion.Trim().TrimStart('v', 'V');
@@ -128,11 +125,10 @@ internal sealed class CoreManager(
         settings ??= await settingsStore.LoadAsync(ct);
 
         await coreStore.EnsureVersionIntegrityAsync(manifest, normalizedVersion, ct);
-        IReadOnlyList<string> serviceProtected = await GetUserServiceProtectedVersionsAsync(ct);
         CorePruneResult pruneResult = await coreStore.ActivateAndPruneAsync(
             normalizedVersion,
             settings.MaxKeepVersions,
-            serviceProtected,
+            [],
             ct
         );
 
@@ -217,14 +213,13 @@ internal sealed class CoreManager(
     )
     {
         CorePruneResult pruneResult;
-        IReadOnlyList<string> serviceProtected = await GetUserServiceProtectedVersionsAsync(ct);
         if (plan.AlreadyCached)
         {
             await coreStore.EnsureVersionIntegrityAsync(plan.Manifest, plan.Asset.Version, ct);
             pruneResult = await coreStore.ActivateAndPruneAsync(
                 plan.Asset.Version,
                 plan.Settings.MaxKeepVersions,
-                serviceProtected,
+                [],
                 ct
             );
         }
@@ -241,7 +236,7 @@ internal sealed class CoreManager(
                 plan.Asset.Version,
                 sha256,
                 maxKeep: plan.Settings.MaxKeepVersions,
-                serviceProtected,
+                [],
                 ct
             );
         }
@@ -329,52 +324,25 @@ internal sealed class CoreManager(
     )
     {
         IReadOnlyList<string> candidates = await coreStore.GetCleanupCandidatesAsync(ct);
-        string? referencedVersion = await _serviceManifestStore.GetUserServiceCoreVersionAsync(ct);
-        List<string> plannedCandidates = [];
-        List<string> protectedByService = [];
-
-        foreach (string candidate in candidates)
-        {
-            if (
-                !string.IsNullOrWhiteSpace(referencedVersion)
-                && string.Equals(candidate, referencedVersion, StringComparison.OrdinalIgnoreCase)
-            )
-            {
-                protectedByService.Add(candidate);
-            }
-            else
-            {
-                plannedCandidates.Add(candidate);
-            }
-        }
 
         if (dryRun)
         {
             return new CoreCleanupResult(
                 DryRun: true,
-                PlannedVersions: plannedCandidates,
+                PlannedVersions: candidates,
                 RemovedVersions: [],
-                SkippedVersions: protectedByService
+                SkippedVersions: []
             );
         }
 
-        CorePruneResult result = await coreStore.CleanupAsync(protectedByService, ct);
-        List<string> skipped = [.. result.SkippedVersions, .. protectedByService];
-        List<string> planned = [.. result.RemovedVersions, .. skipped];
+        CorePruneResult result = await coreStore.CleanupAsync([], ct);
+        List<string> planned = [.. result.RemovedVersions, .. result.SkippedVersions];
         return new CoreCleanupResult(
             DryRun: false,
             PlannedVersions: planned,
             RemovedVersions: result.RemovedVersions,
-            SkippedVersions: skipped
+            SkippedVersions: result.SkippedVersions
         );
-    }
-
-    private async Task<IReadOnlyList<string>> GetUserServiceProtectedVersionsAsync(
-        CancellationToken ct
-    )
-    {
-        string? referenced = await _serviceManifestStore.GetUserServiceCoreVersionAsync(ct);
-        return string.IsNullOrWhiteSpace(referenced) ? [] : [referenced];
     }
 
     private async Task<string> DownloadExtractAndInspectAsync(

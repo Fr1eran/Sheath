@@ -2,17 +2,6 @@
 
 轻量、零侵入、安全优先的 `sing-box` (1.14+) 跨平台内核与系统服务管理外鞘（CLI 工具）。
 
-- **命令名称**：`sheath`（“护套/薄鞘”：极薄包裹外部 `sing-box` 内核，绝不触碰用户配置）
-- **目标平台**：Linux（优先 Fedora 验证交付）与 Windows（`x64` / `arm64`）
-- **核心原则**：
-    1. **配置绝对零侵入**：绝不生成、改写、合并或格式化用户的 JSON/JSONC 配置，配置校验完全委托外部 `sing-box check`。
-  2. **外部内核解耦 + 指纹锁定**：复用外部官方 `sing-box`（1.14+）二进制，注册服务时锁定绝对路径与 SHA-256 指纹。
-  3. **零任意执行 IPC**：绝不监听本地 HTTP/TCP 端口，绝不接受外部动态 `bin_path` 提权执行。
-    4. **OS 原生机制优先**：Linux 委托 `systemd` + `journald`（同时支持 `--scope system` 与 `--scope user`
-       ）；Windows（M5）采用单二进制 `_service` 托管 SCM + Job Object + 轮转日志文件。
-
-详细技术栈与实施路线请见 [ROADMAP.md](./ROADMAP.md)。
-
 ---
 
 ## 安装（Linux）
@@ -21,7 +10,7 @@
 
 ### 方式一：一键脚本安装（推荐）
 
-默认安装最新正式版至 `$HOME/.local/bin`：
+默认安装最新正式版至 `/usr/local/bin`（目录不可写时会自动通过 `sudo` 安装，使 `sudo sheath` 开箱即用）：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Fr1eran/Sheath/main/scripts/install.sh | sh
@@ -36,13 +25,9 @@ curl -fsSL https://raw.githubusercontent.com/Fr1eran/Sheath/main/scripts/install
 # 安装指定版本
 curl -fsSL https://raw.githubusercontent.com/Fr1eran/Sheath/main/scripts/install.sh | sh -s -- --version v0.1.0
 
-# 安装至系统目录（推荐用于 --scope system 系统级服务）
-curl -fsSL https://raw.githubusercontent.com/Fr1eran/Sheath/main/scripts/install.sh | sudo SHEATH_INSTALL_DIR=/usr/local/bin sh
+# 安装至用户目录（仅使用 core / run 时可选）
+curl -fsSL https://raw.githubusercontent.com/Fr1eran/Sheath/main/scripts/install.sh | sh -s -- --dir "$HOME/.local/bin"
 ```
-
-> [!NOTE]
-> 若计划使用 `sudo sheath service install --scope system` 管理全局系统服务，建议将 `sheath` 安装到 `/usr/local/bin`（
-`SHEATH_INSTALL_DIR=/usr/local/bin`），避免因 `sudo` 默认 `secure_path` 不包含 `$HOME/.local/bin` 而找不到命令。
 
 ### 方式二：手动下载与校验
 
@@ -62,7 +47,7 @@ gh attestation verify sheath-v0.1.0-linux-x64.tar.gz --repo Fr1eran/Sheath
 
 # 3. 解压并安装到 PATH 目录
 tar -xzf sheath-v0.1.0-linux-x64.tar.gz sheath
-install -Dm755 sheath "$HOME/.local/bin/sheath"
+sudo install -Dm755 sheath /usr/local/bin/sheath
 ```
 
 ---
@@ -105,43 +90,41 @@ sheath run -C /path/to/confdir -D /path/to/workdir
 sudo sheath run -c /path/to/config.json
 ```
 
-### 3. 安装与管理 `systemd` 服务
+### 3. 安装与管理 `systemd` 系统服务
 
-`sheath service` 支持用户级（`--scope user`）与系统级（`--scope system`，需 `sudo`）两种作用域：
+`sheath service` 统一以系统级 `systemd` 服务运行（`/etc/systemd/system/sheath.service`，需 `sudo`）：
+
+- `service install` 会先校验配置，再将配置文件或目录**只读复制镜像**到 `/etc/sheath/config/`（绝不修改用户原始 JSON/JSONC 内容），同时将当前 `sing-box` 内核复制锁定到 `/usr/local/libexec/sheath/sing-box`，并授予与官方 `sing-box.service` 一致的 Capabilities（`CAP_NET_ADMIN`、`CAP_NET_RAW`、`CAP_NET_BIND_SERVICE`、`CAP_SYS_PTRACE`、`CAP_DAC_READ_SEARCH`）。
+- 修改原始配置文件后，重新执行 `sudo sheath service install -c <path>`（或 `-C <dir>`）同步配置镜像，再运行 `sudo sheath service restart` 生效。
 
 ```sh
-# 用户级服务（systemd --user）
-sheath service install -c ~/.config/sing-box/config.json --scope user
-sheath service start --scope user
-sheath service status --scope user --verbose
-sheath service logs --scope user -f -n 100
+# 安装并启用系统级服务（支持 -c <file> 或 -C <dir>）
+sudo sheath service install -c /etc/sing-box/config.json
+sudo sheath service start
+sudo sheath service status --verbose
+sudo sheath service logs -f -n 100
 
-# 系统级服务（systemd system，需 sudo，将复制并锁定内核指纹）
-sudo sheath service install -c /etc/sing-box/config.json --scope system
-sudo sheath service start --scope system
-sudo sheath service restart --scope system
-sudo sheath service stop --scope system
-sudo sheath service status --scope system --verbose
-sudo sheath service logs --scope system -f
+# 修改原始配置后：重新同步配置镜像并重启
+sudo sheath service install -c /etc/sing-box/config.json
+sudo sheath service restart
 
-# 卸载服务单元（支持 -y 跳过交互确认）
-sheath service remove --scope user -y
-sudo sheath service remove --scope system -y
+# 停止服务 / 卸载服务单元（支持 -y 跳过交互确认）
+sudo sheath service stop
+sudo sheath service remove -y
 ```
 
 ---
 
 ## 卸载
 
-使用 `scripts/uninstall.sh` 卸载 `sheath`（**请以普通用户身份运行，切勿使用 `sudo sh`**；脚本在需要移除 `--scope system`
-服务、系统目录二进制或 `/var/lib/sheath` 时会自动调用 `sudo`）：
+使用 `scripts/uninstall.sh` 卸载 `sheath`（**请以普通用户身份运行，切勿使用 `sudo sh`**；脚本在需要移除系统级服务、系统目录二进制、`/var/lib/sheath` 或 `/etc/sheath` 时会自动调用 `sudo`）：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Fr1eran/Sheath/main/scripts/uninstall.sh | sh
 ```
 
-- **先卸载服务再删除二进制**：脚本会先检查并移除已安装的 `systemd` 服务（`--scope user` / `--scope system`），再删除
-  `sheath` 二进制文件；若服务移除失败或被取消，脚本会中止执行，防止留下孤立的 systemd 单元或受保护内核副本。
+- **先卸载服务再删除二进制**：脚本会先检查并移除已安装的系统级 `systemd` 服务（`/etc/systemd/system/sheath.service`），再删除
+  `sheath` 二进制文件；若服务移除失败或被取消，脚本会中止执行，防止留下孤立的 systemd 单元、`/etc/sheath/config/` 镜像或受保护内核副本。
 - **常用参数**：
     - `--dir <path>` / `SHEATH_INSTALL_DIR=<path>`：指定 `sheath` 所在目录
     - `--purge`：同时清理 `sheath` 托管的数据与配置目录（默认保留；不会触碰用户手写的 `sing-box` 配置文件）

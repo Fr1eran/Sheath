@@ -33,17 +33,9 @@ internal sealed class CoreManifestDto
         = new(StringComparer.OrdinalIgnoreCase);
 }
 
-[JsonConverter(typeof(JsonStringEnumConverter<ServiceScope>))]
-internal enum ServiceScope
-{
-    System,
-    User,
-}
-
 internal sealed class ServiceManifestDto
 {
     public int SchemaVersion { get; set; } = SheathJsonContext.SupportedSchemaVersion;
-    public ServiceScope Scope { get; set; }
     public string? CoreVersion { get; set; }
     public required string CoreSha256 { get; set; }
     public required string CoreBinaryPath { get; set; }

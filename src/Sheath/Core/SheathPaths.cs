@@ -6,6 +6,7 @@ internal sealed class SheathPaths
     private const string DefaultSystemScopeLibexecDir = "/usr/local/libexec/sheath";
     private const string DefaultSystemSystemdUnitPath = "/etc/systemd/system/sheath.service";
     private const string DefaultSystemStateDir = "/var/lib/sheath";
+    private const string DefaultSystemConfigDir = "/etc/sheath/config";
     private const string ServiceManifestFileName = "service-manifest.json";
 
     public SheathPaths(
@@ -14,8 +15,8 @@ internal sealed class SheathPaths
         string? systemScopeLibDir = null,
         string? systemSystemdUnitPath = null,
         string? systemDefaultStateDir = null,
-        string? userSystemdUnitPath = null,
-        string? systemScopeLibexecDir = null
+        string? systemScopeLibexecDir = null,
+        string? systemConfigDir = null
     )
     {
         DataRoot =
@@ -34,14 +35,7 @@ internal sealed class SheathPaths
         SystemScopeLibexecDir = systemScopeLibexecDir ?? DefaultSystemScopeLibexecDir;
         SystemSystemdUnitPath = systemSystemdUnitPath ?? DefaultSystemSystemdUnitPath;
         SystemDefaultStateDir = systemDefaultStateDir ?? DefaultSystemStateDir;
-        UserSystemdUnitPath =
-            userSystemdUnitPath
-            ?? Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                "systemd",
-                "user",
-                "sheath.service"
-            );
+        SystemConfigDir = systemConfigDir ?? DefaultSystemConfigDir;
     }
 
     public string DataRoot { get; }
@@ -58,8 +52,7 @@ internal sealed class SheathPaths
     public string SystemServiceManifestPath => Path.Combine(SystemScopeLibDir, ServiceManifestFileName);
     public string SystemSystemdUnitPath { get; }
     public string SystemDefaultStateDir { get; }
-    public string UserServiceManifestPath => Path.Combine(DataRoot, ServiceManifestFileName);
-    public string UserSystemdUnitPath { get; }
+    public string SystemConfigDir { get; }
 
     public static string CoreExecutableName =>
         OperatingSystem.IsWindows() ? "sing-box.exe" : "sing-box";
@@ -69,12 +62,4 @@ internal sealed class SheathPaths
 
     public string GetCoreVersionBinaryPath(string version) =>
         Path.Combine(GetCoreVersionDir(version), CoreExecutableName);
-
-    public string GetServiceManifestPath(ServiceScope scope) =>
-        scope switch
-        {
-            ServiceScope.System => SystemServiceManifestPath,
-            ServiceScope.User => UserServiceManifestPath,
-            _ => throw new ArgumentOutOfRangeException(nameof(scope), scope, "Unsupported service scope."),
-        };
 }

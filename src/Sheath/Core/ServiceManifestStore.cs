@@ -16,12 +16,11 @@ internal sealed class ServiceManifestStore(SheathPaths paths)
         | UnixFileMode.OtherRead
         | UnixFileMode.OtherExecute;
 
-    public async Task<ServiceManifestDto?> LoadAsync(
-        ServiceScope scope,
-        CancellationToken ct = default
-    )
+    public bool Exists() => File.Exists(paths.SystemServiceManifestPath);
+
+    public async Task<ServiceManifestDto?> LoadAsync(CancellationToken ct = default)
     {
-        string manifestPath = paths.GetServiceManifestPath(scope);
+        string manifestPath = paths.SystemServiceManifestPath;
         if (!File.Exists(manifestPath))
         {
             return null;
@@ -42,20 +41,10 @@ internal sealed class ServiceManifestStore(SheathPaths paths)
             );
         }
 
-        if (manifest.Scope != scope)
-        {
-            throw new InvalidDataException(
-                $"Service manifest scope '{manifest.Scope}' does not match expected scope '{scope}'."
-            );
-        }
-
         return manifest;
     }
 
-    public Task SaveAsync(
-        ServiceManifestDto manifest,
-        CancellationToken ct = default
-    )
+    public Task SaveAsync(ServiceManifestDto manifest, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(manifest);
 
@@ -66,51 +55,21 @@ internal sealed class ServiceManifestStore(SheathPaths paths)
             );
         }
 
-        string manifestPath = paths.GetServiceManifestPath(manifest.Scope);
-        (UnixFileMode? fileMode, UnixFileMode? dirMode) = manifest.Scope switch
-        {
-            ServiceScope.System => ((UnixFileMode?)SystemManifestFileMode, (UnixFileMode?)SystemLibDirectoryMode),
-            ServiceScope.User => ((UnixFileMode?)null, (UnixFileMode?)null),
-            _ => throw new ArgumentOutOfRangeException(
-                nameof(manifest),
-                manifest.Scope,
-                "Unsupported service scope."
-            ),
-        };
-
         return StoreHelper.SaveJsonAsync(
-            manifestPath,
+            paths.SystemServiceManifestPath,
             manifest,
             SheathJsonContext.Default.ServiceManifestDto,
-            fileMode,
-            dirMode,
+            SystemManifestFileMode,
+            SystemLibDirectoryMode,
             ct
         );
     }
 
-    public void Delete(ServiceScope scope)
+    public void Delete()
     {
-        string manifestPath = paths.GetServiceManifestPath(scope);
-        if (File.Exists(manifestPath))
+        if (File.Exists(paths.SystemServiceManifestPath))
         {
-            File.Delete(manifestPath);
+            File.Delete(paths.SystemServiceManifestPath);
         }
-    }
-
-    public async Task<string?> GetUserServiceCoreVersionAsync(CancellationToken ct = default)
-    {
-        ServiceManifestDto? manifest = await LoadAsync(ServiceScope.User, ct);
-        return string.IsNullOrWhiteSpace(manifest?.CoreVersion) ? null : manifest.CoreVersion;
-    }
-
-    public async Task<bool> IsCoreVersionReferencedByUserServiceAsync(
-        string version,
-        CancellationToken ct = default
-    )
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(version);
-        string? referencedVersion = await GetUserServiceCoreVersionAsync(ct);
-        return referencedVersion is not null
-            && string.Equals(referencedVersion, version.Trim(), StringComparison.OrdinalIgnoreCase);
     }
 }

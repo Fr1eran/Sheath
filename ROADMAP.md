@@ -23,7 +23,7 @@
 | **M1**   | Linux `+x` 权限、扁平版本库与配置预检                                     | **纯 .NET BCL**                                                | `File.SetUnixFileMode`（`UnixFileMode`）、`HttpClient`、`ProcessRunner`；无 `current` 目录符号链接（由 `manifest.json` 解析 `current_version`）；`SingBoxConfigChecker` 调内核 `sing-box check`                 |
 | **M2**   | 纯前台运行（`run`）                                                       | **纯 .NET BCL**                                                | 前台使用 `PosixSignalRegistration.Create`（Windows 预留 `Console.CancelKeyPress`）透传信号与子进程退出码；允许 `sudo sheath run`（通过 `XDG_*` / `getent passwd` / `/etc/passwd` 只读定位调用者内核，未传 `-D` 时自动隔离至 `/tmp/sheath-run-*` 临时目录并在退出时清理） |
 | **M3**   | Linux 权限与 UID 检测                                                     | **BCL 优先**，按需 `[LibraryImport("libc")]`                   | 首选 `Environment.IsPrivilegedProcess`（`geteuid() == 0`）；仅在 `SUDO_UID`/CLI 探测不足时补充手写 `[LibraryImport("libc")]`                                                                                     |
-| **M3**   | `systemd` / `sysusers` / SELinux / `journalctl`                           | **`ProcessRunner` + BCL 文件 API**                             | 调用 `systemctl`、`systemd-sysusers`、`loginctl`、`journalctl`、`getenforce`/`restorecon`；不生成 Polkit `.rules`（`--scope system` 统一要求 `sudo`），不直接 P/Invoke `libsystemd.so` / `libselinux.so`           |
+| **M3**   | `systemd` / `sysusers` / SELinux / `journalctl`                           | **`ProcessRunner` + BCL 文件 API**                             | 调用 `systemctl`、`systemd-sysusers`、`journalctl`、`getenforce`/`restorecon`；不生成 Polkit `.rules`（统一要求 `sudo`），不直接 P/Invoke `libsystemd.so` / `libselinux.so` |
 | **M4**   | Linux GitHub Releases 自动化交付                                          | **GitHub Actions + Shell 脚本**                                | 双架构（`linux-x64` / `linux-arm64`）NativeAOT `.tar.gz` + `.sha256` + Attestation + 用户目录 `install.sh`                                                                                                       |
 | **M5**   | Win32 SCM 托管循环与服务控制（`_service` / `service`）                    | **`CsWin32`** + `SafeScHandle`                                 | 配合 `[UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]` 实现 `ServiceMain` 与 `HandlerEx`（覆盖 `StartServiceCtrlDispatcherW`、`RegisterServiceCtrlHandlerExW`、`SetServiceStatus`、`OpenSCManagerW`、`CreateServiceW`、`OpenServiceW`、`StartServiceW`、`ControlService`、`QueryServiceStatusEx`、`ChangeServiceConfig2W`、`DeleteService`） |
 | **M5**   | 子进程独立进程组（`CREATE_NEW_PROCESS_GROUP`）                            | **纯 .NET 10 BCL**                                             | 直接使用 .NET 10 新增的 `ProcessStartInfo.CreateNewProcessGroup = true`（`[SupportedOSPlatform("windows")]`）                                                                                                    |
@@ -90,7 +90,7 @@ Sheath/
      - `sheath core install [version] [--pre] [--mirror <url>|--no-mirror]`：不传 `version` 时拉取最新正式版（`--pre` 允许拉取预发布版），传入 `version` 时安装指定版本；校验 SHA-256 并解压后，原子更新 `manifest.json` 激活。
      - `sheath core use <version> | --previous | --system`：切换 `current_version`、回切 `previous_version`，或在 `settings.json` 切换 `prefer_system_core = true`（仅 `core use` 改变 `prefer_system_core`）。
    - 自动裁剪与显式清理：`install` 激活后依据 `settings.json` 中 `max_keep_versions`（默认 `5`，`>= 0`）自动保留最近版本（强制保护 `Current`、`Previous`；Windows 上被占用的历史版本目录跳过并告警）。`core cleanup [--dry-run]` 显式清理除 `Current` 外的所有历史版本（包含 `Previous`，需确认或 `-y`）。
-   - **用户态 vs 系统服务锁定边界**：系统服务（`--scope system`）在 `service install` 时由管理员将当前活动内核复制锁定至受保护目录并写入 `service-manifest.json`。`service start` / `restart` 始终运行已锁定的服务副本；当 `core install` / `core use` / `service status` 检测到用户态活动内核与服务锁定副本 SHA-256 不一致时，输出漂移告警并引导管理员重跑 `service install` 覆盖更新。
+   - **用户态 vs 系统服务锁定边界**：系统服务在 `service install` 时由管理员将当前活动内核复制锁定至受保护目录并写入 `service-manifest.json`，同时将配置校验并只读复制镜像至 `/etc/sheath/config/`。`service start` / `restart` 始终运行已锁定的服务副本与镜像配置；当 `core install` / `core use` / `service status` 检测到用户态活动内核与服务锁定副本 SHA-256 不一致时，输出漂移告警并引导管理员重跑 `service install` 覆盖更新。
 5. **Token、代理与镜像安全**：本地配置文件不落盘任何敏感凭证——GitHub API Token 仅从环境变量 `GITHUB_TOKEN` / `GH_TOKEN` 读取并仅发送至 `api.github.com`；网络请求全权依赖 .NET BCL 自动检测系统代理及标准环境变量（`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`）；下载镜像按 **`--mirror <url>` > `settings.json`（`github_mirror_url`）** 两层优先级生效（支持 `--no-mirror` 单次直连绕过持久配置），且仅重写 `github.com` 资源下载链接。
 
 ### 3.2 轻量命令树与退出码矩阵
@@ -104,13 +104,13 @@ sheath
 │   └── cleanup [--dry-run] [-y]
 │
 ├── service
-│   ├── install (-c <file> | -C <dir>) [-D <dir>] [--scope system|user] [--no-enable]
-│   ├── remove [--scope system|user] [-y]
-│   ├── start [--scope system|user] [--no-wait] [--timeout <sec>]
-│   ├── stop [--scope system|user] [--no-wait] [--timeout <sec>] [--force]
-│   ├── restart [--scope system|user] [--no-wait] [--timeout <sec>]
-│   ├── status [--scope system|user] [--verbose]
-│   └── logs [--scope system|user] [-f] [-n <lines>]
+│   ├── install (-c <file> | -C <dir>) [-D <dir>] [--no-enable]
+│   ├── remove [-y]
+│   ├── start [--no-wait] [--timeout <sec>]
+│   ├── stop [--no-wait] [--timeout <sec>] [--force]
+│   ├── restart [--no-wait] [--timeout <sec>]
+│   ├── status [--verbose]
+│   └── logs [-f] [-n <lines>]
 │
 └── run (-c <file> | -C <dir>) [-D <dir>]
 ```
@@ -122,11 +122,11 @@ sheath
 | `sheath core use <version \| --previous \| --system>`                                                   |          M1           | 切换活动版本、回切上一版本或切换系统 `PATH` 内核偏好（`prefer_system_core`）；缺参直接报错退出 `2`                                                                                  | `0`, `1`, `2`                     |
 | `sheath core cleanup [--dry-run]`                                                                       |          M1           | 清理除 `Current` 外的全部历史版本（含 `Previous`）；遇占用目录跳过告警；需确认或 `-y`                                                                                               | `0`, `1`, `2`                     |
 | `sheath run (-c <file>\|-C <dir>) [-D <dir>]`                                                           |          M2           | 纯前台运行 `sing-box run`（透传信号、stdio 与退出码）；支持直接 `sudo sheath run`（只读定位原用户内核并在未传 `-D` 时隔离至临时工作目录）                                        | `1..4`（启动前）；前台透传子进程退出码 |
-| `sheath service install (-c <file>\|-C <dir>) [-D <dir>] [--scope system\|user] [--no-enable]`          | M3 (Linux) / M5 (Win) | 幂等部署或覆盖更新系统服务（默认开启开机自启，传 `--no-enable` 跳过）；校验配置与证书路径可读性；`--scope system` 强制显式提权并复制锁定内核/宿主                                  | `0`, `1`, `2`, `3`, `4`           |
-| `sheath service remove [--scope system\|user]`                                                          | M3 (Linux) / M5 (Win) | 停止并卸载已安装服务及锁定副本（仅单 scope 安装时自动检测）；需确认或 `-y`                                                                                                          | `0`, `1`, `2`, `4`, `5`           |
-| `sheath service <start\|stop\|restart> [--scope system\|user] [--no-wait] [--timeout <sec>] [--force]` | M3 (Linux) / M5 (Win) | 控制已安装服务；`start`/`restart` 对已绑定配置预检先行（失败返回 `3` 且原进程不受影响），随后异步就绪/停止探针；`--scope system` 统一要求提权                                      | `0`, `1`, `2`, `3`, `4`, `5`, `6` |
-| `sheath service status [--scope system\|user] [--verbose]`                                              | M3 (Linux) / M5 (Win) | 查询服务存活、PID/状态、运行时长、活动内核版本/服务锁定漂移、绑定配置（`Panel` / `--verbose` `Tree`）                                                                              | `0`, `2`, `5`                     |
-| `sheath service logs [--scope system\|user] [-f] [-n <lines>]`                                          | M3 (Linux) / M5 (Win) | 读取与跟踪服务日志（Linux 对接 `journalctl`，Windows 读取 `state/sing-box.log` 轮转日志）                                                                                           | `0`, `2`, `4`, `5`                |
+| `sheath service install (-c <file>\|-C <dir>) [-D <dir>] [--no-enable]`          | M3 (Linux) / M5 (Win) | 幂等部署或覆盖更新系统服务（默认开启开机自启，传 `--no-enable` 跳过）；校验配置并将配置只读复制镜像至 `/etc/sheath/config/`；强制显式提权并复制锁定内核/宿主 | `0`, `1`, `2`, `3`, `4`           |
+| `sheath service remove [-y]`                                                          | M3 (Linux) / M5 (Win) | 停止并卸载已安装服务、`/etc/sheath/config/` 镜像与锁定内核副本；需确认或 `-y`                                                                                      | `0`, `1`, `2`, `4`, `5`           |
+| `sheath service <start\|stop\|restart> [--no-wait] [--timeout <sec>] [--force]` | M3 (Linux) / M5 (Win) | 控制已安装服务；`start`/`restart` 对已绑定配置预检先行（失败返回 `3` 且原进程不受影响），随后异步就绪/停止探针（崩溃/失败时附带 `journalctl` 尾部日志）；统一要求提权 | `0`, `1`, `2`, `3`, `4`, `5`, `6` |
+| `sheath service status [--verbose]`                                              | M3 (Linux) / M5 (Win) | 查询服务存活、PID/状态、重启次数（`NRestarts`）、运行时长、活动内核版本/服务锁定漂移、绑定配置（`Panel` / `--verbose` `Tree`）                                | `0`, `2`, `5`                     |
+| `sheath service logs [-f] [-n <lines>]`                                          | M3 (Linux) / M5 (Win) | 读取与跟踪服务日志（Linux 对接 `journalctl`，Windows 读取 `state/sing-box.log` 轮转日志）                                                                         | `0`, `2`, `4`, `5`                |
 | `sheath _service --manifest <path>`                                                                     |          M5           | **隐藏内部命令**：Windows SCM 托管宿主入口，不面向用户直接调用                                                                                                                      | Win32 服务退出码                  |
 
 - **退出码契约**：
@@ -134,7 +134,7 @@ sheath
   - `1` 通用/网络/完整性错误（含下载失败、SHA-256 校验失败、内核 `< 1.14`）；
   - `2` 参数或交互缺失错误（互斥标志 `-c` + `-C`、缺少必需参数、非 TTY 无法确认或未传 `-y`）；
   - `3` 配置预检失败（`sing-box check` 失败；`service install`/`start`/`restart` 拦截并返回 `3`）；
-  - `4` 权限不足（未提权执行 `--scope system` 操作、非 TTY 下内核因权限不足退出、SELinux 拒绝或受保护目录越权）；
+  - `4` 权限不足（未提权执行系统服务管理操作、非 TTY 下内核因权限不足退出、SELinux 拒绝或受保护目录越权）；
   - `5` 服务未安装或未运行；
   - `6` 启动、停止或重启超时。
 
@@ -145,19 +145,15 @@ sheath
    sheath core install [--mirror https://mirror.example/]   # 拉取最新正式版 (>= 1.14)，校验 SHA-256 并激活
    sheath run -c ./config.json                              # 前台运行调试（需要 TUN/特权端口时直接 sudo sheath run -c ./config.json）
    ```
-2. **Linux 无特权后台常驻（用户级服务）**
+2. **系统级服务部署与配置更新（客户端与服务端通用）**
    ```text
-   sheath service install --scope user -c ./config.json     # 部署 ~/.config/systemd/user/sheath.service（默认启用开机自启）
-   sheath service start                                     # 预检 -> systemd 启动 -> 就绪探针
-   sheath service status && sheath service logs -f          # 查看状态与实时日志
+   sudo sheath service install -c /etc/sing-box/config.json   # 管理员锁定内核并将配置只读镜像至 /etc/sheath/config/
+   sudo sheath service start                                  # 预检 -> 拉起 -> 异步就绪探针
+   # 修改原配置后同步镜像并重启：
+   sudo sheath service install -c /etc/sing-box/config.json   # 重新校验并更新 /etc/sheath/config/ 镜像
+   sudo sheath service restart                                # 预检并重启生效（失败返回 3 且原进程不受影响）
    ```
-3. **系统级服务部署与配置更新（客户端与服务端通用）**
-   ```text
-   sudo sheath service install --scope system -c /etc/sing-box/config.json   # 管理员锁定内核与配置（含 CAP_NET_BIND_SERVICE/CAP_NET_ADMIN）
-   sudo sheath service start                                                 # 预检 -> 拉起 -> 异步就绪探针
-   sudo sheath service restart                                               # 修改配置后重启：先跑 sing-box check，失败返回 3 且原进程不受影响
-   ```
-4. **日常内核升级与服务更新**
+3. **日常内核升级与服务更新**
    ```text
    sheath core install                                                       # 拉取最新正式版并原子更新 manifest.json 激活；若系统服务已锁定则提示漂移
    sudo sheath service install -c /etc/sing-box/config.json                  # 幂等覆盖更新已锁定的服务内核副本
@@ -185,33 +181,28 @@ sheath
   1. 实现 `sheath run (-c <file>|-C <dir>) [-D <dir>]`：
      - 校验活动内核完整性与配置参数互斥，普通用户默认工作目录 `-D` 指向 `state/`。
      - **提权边界与只读解析（Linux）**：
-       - **`SUDO_UID` / `DOAS_USER` 命令级拦截**：`sheath core` 与 `sheath service ... --scope user` 检测到 `SUDO_UID` / `DOAS_USER` 时直接拦截返回退出码 `4`（纯 `root` 放行）；`sheath run` 与 `sheath service ... --scope system` 允许 `sudo` 执行。
-       - **`sudo` 下只读定位调用者内核（零 P/Invoke）**：`sudo sheath run`（及 `sudo sheath service install --scope system`）按 `XDG_DATA_HOME`/`XDG_CONFIG_HOME` → `getent passwd` → `/etc/passwd` 只读解析原用户 `cores/` 与 `settings.json`（绝不写回原用户目录），未找到时回退系统 `PATH` 内核。
+       - **`SUDO_UID` / `DOAS_USER` 命令级拦截**：`sheath core` 检测到 `SUDO_UID` / `DOAS_USER` 时直接拦截返回退出码 `4`（纯 `root` 放行）；`sheath run` 与 `sheath service` 允许 `sudo` 执行。
+       - **`sudo` 下只读定位调用者内核（零 P/Invoke）**：`sudo sheath run`（及 `sudo sheath service install`）按 `XDG_DATA_HOME`/`XDG_CONFIG_HOME` → `getent passwd` → `/etc/passwd` 只读解析原用户 `cores/` 与 `settings.json`（绝不写回原用户目录），未找到时回退系统 `PATH` 内核。
        - **`sudo` 下工作目录隔离**：未显式传入 `-D` 时将工作目录指向 `/tmp/sheath-run-<guid>` 并在退出时清理，避免在用户 `state/` 留下 root 属主文件。
      - **纯前台透传**：直接派生前台 `sing-box run`（不接管 TTY stdio，不调用 `setpriv`），通过 `PosixSignalRegistration`（Windows 预留 `Console.CancelKeyPress`）透传信号与子进程退出码。
 - **M2 验收门禁（DoD）**：
   - `dotnet publish -c Release`（`TrimMode=full` + `TreatWarningsAsErrors=true`）零裁剪/AOT 警告。
   - 前台 `sheath run` 与 `sudo sheath run` 均可正常捕获信号优雅退出，且无权限污染。
 
-### **M3：Linux / Fedora 原生服务（系统级 + 用户级，兼顾客户端与服务端）**
+### **M3：Linux / Fedora 原生系统服务（兼顾客户端与服务端）**
 - **交付范围**：
-  1. 实现 `sheath service <install|remove> [--scope system|user]`（仅单 scope 安装时自动检测；`--scope system` 管理操作要求 `Environment.IsPrivilegedProcess`；`install` 幂等覆盖更新且默认开启自启，`--no-enable` 跳过）：
-      - `--scope system`：管理员将已校验内核复制锁定至受保护路径（`/usr/local/libexec/sheath/sing-box`，`bin_t`），写入系统级
-        `/usr/local/lib/sheath/service-manifest.json`（`schema_version = 1`），生成 `/etc/systemd/system/sheath.service`（
-        `User=sing-box` + `StateDirectory=sheath` 默认 `-D /var/lib/sheath`，用户显式传 `-D` 时尊重并校验可写性 + 最小
-        Capabilities：`CAP_NET_ADMIN`、`CAP_NET_RAW`、`CAP_NET_BIND_SERVICE` + `NoNewPrivileges=yes`），检测并触发
-        `systemd-sysusers`，校验配置及引用证书路径的可读性与 SELinux 上下文（拦截 Enforcing 下非 `bin_t` 路径）。
-     - `--scope user`：禁止 `sudo` 调用；不复制内核，直接引用用户态当前活动内核路径，写入用户态 `service-manifest.json`（`core cleanup` 保护正在被用户级服务引用的版本），生成 `~/.config/systemd/user/sheath.service`，支持 `sing-box 1.14+` `tun.netns` 或非特权服务端监听的零特权运行与 `loginctl enable-linger` 检查。
-  2. 通过 `ProcessRunner` + BCL 交付 `service <start|stop|restart|status|logs>`（`--scope system` 的 `start`/`stop`/`restart` 要求提权，`status`/`logs` 只读查询允许普通用户或 `sudo`；`start`/`restart` 对已绑定配置预检先行 + `journald` 异步就绪探针，检测并提示服务内核 SHA-256 漂移；不生成 Polkit `.rules`，不直接 P/Invoke `libsystemd.so` / `libselinux.so`）。
+  1. 实现 `sheath service <install|remove>`（管理操作要求 `Environment.IsPrivilegedProcess`；`install` 幂等覆盖更新且默认开启自启，`--no-enable` 跳过）：
+     - 管理员将已校验内核复制锁定至受保护路径（`/usr/local/libexec/sheath/sing-box`，`bin_t`），将配置只读复制镜像至 `/etc/sheath/config/`（`0755` 目录 / `0644` 文件，绝不修改用户原始 JSON/JSONC 内容），写入系统级 `/usr/local/lib/sheath/service-manifest.json`（`schema_version = 1`），生成 `/etc/systemd/system/sheath.service`（`User=sing-box` + `StateDirectory=sheath` 默认 `-D /var/lib/sheath`，用户显式传 `-D` 时尊重并校验可写性 + 对齐官方 `sing-box.service` 的 Capabilities：`CAP_NET_ADMIN`、`CAP_NET_RAW`、`CAP_NET_BIND_SERVICE`、`CAP_SYS_PTRACE`、`CAP_DAC_READ_SEARCH` + `NoNewPrivileges=yes`），检测并触发 `systemd-sysusers`，校验配置及引用证书路径的可读性与 SELinux 上下文（拦截 Enforcing 下非 `bin_t` 路径）；`remove` 同步清理 `/etc/sheath/config/`。
+  2. 通过 `ProcessRunner` + BCL 交付 `service <start|stop|restart|status|logs>`（`start`/`stop`/`restart` 要求提权，`status`/`logs` 只读查询允许普通用户或 `sudo`；`start`/`restart` 对已绑定配置预检先行 + `journald` 异步就绪探针，崩溃或失败时附带最近 `journalctl` 日志；`status` 展示 `NRestarts` 重启计数并检测服务内核 SHA-256 漂移；不生成 Polkit `.rules`，不直接 P/Invoke `libsystemd.so` / `libselinux.so`）。
 - **M3 验收门禁（DoD）**：
-  - 在 Fedora（SELinux Enforcing）环境中，`--scope system` 可同时稳定运行客户端（`1.14+` TUN + `auto_redirect`）与服务端（`< 1024` 端口 + 本地证书/ACME）且无 AVC 拒绝日志；`--scope user` 正常运行。
+  - 在 Fedora（SELinux Enforcing）环境中，可同时稳定运行客户端（`1.14+` TUN + `auto_redirect`）与服务端（`< 1024` 端口 + 本地证书/ACME）且无 AVC 拒绝日志。
   - 构造坏配置执行 `sheath service restart` 时预检拦截返回退出码 `3`，原运行中内核保持不受影响。
 
 ### **M4：Linux GitHub Releases 自动化交付**
 - **交付范围**：
   1. 配置 GitHub Actions Linux 双架构原生构建矩阵：`ubuntu-24.04`（`linux-x64`）、`ubuntu-24.04-arm`（`linux-arm64`）。
   2. 自动打包 `.tar.gz` 至 GitHub Releases，附带 `.sha256` 校验文件与 Release Attestation 构建溯源证明。
-  3. 提供轻量的 Linux 用户目录安装脚本（`install.sh`）；不实现内置 `self update` / `self uninstall`。
+  3. 提供轻量的 Linux 安装与卸载脚本（`install.sh` 默认安装至 `/usr/local/bin`，`uninstall.sh` 先卸载服务再删除二进制）；不实现内置 `self update` / `self uninstall`。
 - **M4 验收门禁（DoD）**：
   - GitHub Actions Linux 双架构 NativeAOT 构建、`dotnet test` 与 Release Attestation 全部通过；通过 `install.sh` 部署后可完整跑通 `core`、`run` 与 `service` 链路。
 
