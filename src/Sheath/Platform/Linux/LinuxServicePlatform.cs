@@ -10,8 +10,6 @@ namespace Sheath.Platform.Linux;
 internal sealed class LinuxServicePlatform : IServicePlatform
 {
     internal const string UnitName = "sheath.service";
-    internal const string DefaultSysusersConfPath = "/usr/lib/sysusers.d/sheath.conf";
-    private const string ServiceUserName = "sing-box";
     private const int CrashLogLines = 10;
 
     private static readonly UnixFileMode Mode0644 =
@@ -30,20 +28,18 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         | UnixFileMode.OtherExecute;
 
     private static readonly TimeSpan DefaultPollInterval = TimeSpan.FromMilliseconds(200);
+    private readonly Func<bool> _isPrivilegedProcess;
 
     private readonly SheathPaths _paths;
-    private readonly IProcessRunner _processRunner;
-    private readonly IProcessPlatform _processPlatform;
-    private readonly Func<bool> _isPrivilegedProcess;
-    private readonly string _sysusersConfPath;
     private readonly TimeSpan _pollInterval;
+    private readonly IProcessPlatform _processPlatform;
+    private readonly IProcessRunner _processRunner;
 
     public LinuxServicePlatform(
         SheathPaths paths,
         IProcessRunner processRunner,
         IProcessPlatform processPlatform,
         Func<bool>? isPrivilegedProcess = null,
-        string? sysusersConfPath = null,
         TimeSpan? pollInterval = null
     )
     {
@@ -55,9 +51,6 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         _processRunner = processRunner;
         _processPlatform = processPlatform;
         _isPrivilegedProcess = isPrivilegedProcess ?? (static () => Environment.IsPrivilegedProcess);
-        _sysusersConfPath = string.IsNullOrWhiteSpace(sysusersConfPath)
-            ? DefaultSysusersConfPath
-            : sysusersConfPath;
         _pollInterval = pollInterval is { } interval && interval > TimeSpan.Zero
             ? interval
             : DefaultPollInterval;
@@ -85,8 +78,6 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         }
 
         List<string> warnings = [];
-
-        await EnsureSystemServiceUserAsync(ct);
 
         StoreHelper.CopyReplace(
             request.CoreBinaryPath,
@@ -123,17 +114,8 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         if (!useDefaultStateDir)
         {
             Directory.CreateDirectory(effectiveStateDir);
-            await ValidateDirectoryAccessibleAsServiceUserAsync(effectiveStateDir, warnings, ct);
+            _processPlatform.EnsureStateDirectoryWritable(effectiveStateDir);
         }
-
-        IReadOnlyList<string> checkWarnings = await ValidateSystemConfigAsync(
-            _paths.SystemServiceBinaryPath,
-            effectiveConfigPath,
-            request.IsConfigDirectory,
-            !useDefaultStateDir ? effectiveStateDir : null,
-            ct
-        );
-        warnings.AddRange(checkWarnings);
 
         await RunSystemctlAsync(["daemon-reload"], ct);
         if (request.Enable)
@@ -160,7 +142,6 @@ internal sealed class LinuxServicePlatform : IServicePlatform
 
         StoreHelper.TryDeleteFile(_paths.SystemSystemdUnitPath);
         StoreHelper.TryDeleteFile(_paths.SystemServiceBinaryPath);
-        StoreHelper.TryDeleteFile(_sysusersConfPath);
         StoreHelper.TryDeleteDirectory(_paths.SystemConfigDir);
         if (Path.GetDirectoryName(_paths.SystemConfigDir) is { } parentConfigDir)
         {
@@ -406,31 +387,6 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         }
     }
 
-    private async Task EnsureSystemServiceUserAsync(CancellationToken ct)
-    {
-        ProcessResult idResult = await _processRunner.RunAsync("id", ["-u", ServiceUserName], ct: ct);
-        if (idResult.ExitCode == 0)
-        {
-            return;
-        }
-
-        string sysusersContent = $"u {ServiceUserName} - \"sing-box service user\"\n";
-        await WriteTextAtomicAsync(_sysusersConfPath, sysusersContent, Mode0644, Mode0755, ct);
-
-        ProcessResult sysusersResult = await _processRunner.RunAsync(
-            "systemd-sysusers",
-            [_sysusersConfPath],
-            ct: ct
-        );
-        if (sysusersResult.ExitCode != 0)
-        {
-            throw new CliCommandException(
-                ExitCodes.GeneralError,
-                $"Failed to create system user '{ServiceUserName}' with systemd-sysusers: {FirstNonEmpty(sysusersResult.StandardError, sysusersResult.StandardOutput)}"
-            );
-        }
-    }
-
     private async Task ApplySeLinuxContextAsync(List<string> warnings, CancellationToken ct)
     {
         ProcessResult? getenforceResult = await RunOptionalProcessAsync("getenforce", [], ct);
@@ -663,18 +619,17 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         sb.AppendLine();
         sb.AppendLine("[Service]");
         sb.AppendLine("Type=simple");
-        sb.AppendLine($"User={ServiceUserName}");
         sb.AppendLine(
             "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH"
         );
         sb.AppendLine(
             "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH"
         );
-        sb.AppendLine("NoNewPrivileges=yes");
         if (includeStateDirectoryDirective)
         {
             sb.AppendLine("StateDirectory=sheath");
         }
+
         sb.AppendLine(
             $"ExecStart={FormatSystemdArg(binaryPath)} run {configFlag} {FormatSystemdArg(configPath)} -D {FormatSystemdArg(stateDirectory)}"
         );
@@ -712,84 +667,6 @@ internal sealed class LinuxServicePlatform : IServicePlatform
             directoryUnixMode,
             ct
         );
-
-    public async Task<IReadOnlyList<string>> ValidateSystemConfigAsync(
-        string coreBinaryPath,
-        string configPath,
-        bool isConfigDirectory,
-        string? workingDirectory,
-        CancellationToken ct = default
-    )
-    {
-        List<string> warnings = [];
-        List<string> args =
-        [
-            "-u",
-            ServiceUserName,
-            "--",
-            coreBinaryPath,
-            "check",
-            isConfigDirectory ? "-C" : "-c",
-            configPath,
-        ];
-
-        if (!string.IsNullOrWhiteSpace(workingDirectory))
-        {
-            args.Add("-D");
-            args.Add(workingDirectory);
-        }
-
-        ProcessResult? result = await RunOptionalProcessAsync("runuser", args, ct);
-        if (result is null)
-        {
-            warnings.Add(
-                $"'runuser' was not found; skipped running 'sing-box check' as service user '{ServiceUserName}'."
-            );
-            return warnings;
-        }
-
-        if (result.ExitCode != 0)
-        {
-            string details = FirstNonEmpty(result.StandardError, result.StandardOutput);
-            throw new CliCommandException(
-                ExitCodes.ConfigCheckFailed,
-                $"Configuration check as service user '{ServiceUserName}' failed.",
-                string.IsNullOrWhiteSpace(details) ? null : details
-            );
-        }
-
-        return warnings;
-    }
-
-    private async Task ValidateDirectoryAccessibleAsServiceUserAsync(
-        string stateDir,
-        List<string> warnings,
-        CancellationToken ct
-    )
-    {
-        ProcessResult? result = await RunOptionalProcessAsync(
-            "runuser",
-            ["-u", ServiceUserName, "--", "test", "-w", stateDir, "-a", "-x", stateDir],
-            ct
-        );
-        if (result is null)
-        {
-            _processPlatform.EnsureStateDirectoryWritable(stateDir);
-            warnings.Add(
-                $"'runuser' was not found; could not verify write/execute access to '{stateDir}' as '{ServiceUserName}'."
-            );
-            return;
-        }
-
-        if (result.ExitCode != 0)
-        {
-            throw new CliCommandException(
-                ExitCodes.PermissionDenied,
-                $"State directory '{stateDir}' is not writable or traversable by service user '{ServiceUserName}'.",
-                $"Ensure '{ServiceUserName}' has execute (x) permission on parent directories and write (w) permission on '{stateDir}'."
-            );
-        }
-    }
 
     private static void TryDeleteDirectoryIfEmpty(string directoryPath)
     {

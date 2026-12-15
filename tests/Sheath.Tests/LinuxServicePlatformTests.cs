@@ -11,7 +11,6 @@ public sealed class LinuxServicePlatformTests : IDisposable
     private readonly string _configFilePath;
     private readonly SheathPaths _paths;
     private readonly string _sourceBinaryPath;
-    private readonly string _sysusersConfPath;
     private readonly string _tempRoot;
 
     public LinuxServicePlatformTests()
@@ -36,8 +35,6 @@ public sealed class LinuxServicePlatformTests : IDisposable
         _configFilePath = Path.Combine(_tempRoot, "etc-sing-box", "config.json");
         Directory.CreateDirectory(Path.GetDirectoryName(_configFilePath)!);
         File.WriteAllText(_configFilePath, "{\"log\":{\"level\":\"info\"}}");
-
-        _sysusersConfPath = Path.Combine(_tempRoot, "sysusers.d", "sheath.conf");
     }
 
     public void Dispose()
@@ -117,16 +114,11 @@ public sealed class LinuxServicePlatformTests : IDisposable
     }
 
     [Fact]
-    public async Task Install_MirrorsConfigFile_CreatesSysusers_WritesUnitAndReloadsSystemd()
+    public async Task Install_MirrorsConfigFile_WritesUnitAndReloadsSystemd()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         var runner = new RecordingRunner((program, args) =>
         {
-            if (program == "id")
-            {
-                return new ProcessResult(1, string.Empty, "id: 'sing-box': no such user");
-            }
-
             if (program == "getenforce")
             {
                 throw new Win32Exception(2, "No such file or directory");
@@ -162,11 +154,8 @@ public sealed class LinuxServicePlatformTests : IDisposable
         Assert.True(File.Exists(expectedMirroredConfig));
         Assert.Equal("{\"log\":{\"level\":\"info\"}}", File.ReadAllText(expectedMirroredConfig));
 
-        Assert.True(File.Exists(_sysusersConfPath));
-        Assert.Contains("u sing-box - \"sing-box service user\"", File.ReadAllText(_sysusersConfPath));
-
         string unitText = File.ReadAllText(_paths.SystemSystemdUnitPath);
-        Assert.Contains("User=sing-box", unitText);
+        Assert.DoesNotContain("User=", unitText);
         Assert.Contains(
             "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH",
             unitText
@@ -175,7 +164,6 @@ public sealed class LinuxServicePlatformTests : IDisposable
             "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH",
             unitText
         );
-        Assert.Contains("NoNewPrivileges=yes", unitText);
         Assert.Contains("StateDirectory=sheath", unitText);
         Assert.Contains(
             $"ExecStart={_paths.SystemServiceBinaryPath} run -c {expectedMirroredConfig} -D {_paths.SystemDefaultStateDir}",
@@ -183,15 +171,6 @@ public sealed class LinuxServicePlatformTests : IDisposable
         Assert.Contains("Restart=on-failure", unitText);
         Assert.Contains("WantedBy=multi-user.target", unitText);
 
-        Assert.Contains(
-            runner.Calls,
-            c => c.Program == "runuser"
-                 && c.Args.SequenceEqual([
-                     "-u", "sing-box", "--", _paths.SystemServiceBinaryPath, "check", "-c", expectedMirroredConfig
-                 ])
-        );
-        Assert.Contains(runner.Calls,
-            c => c.Program == "systemd-sysusers" && c.Args.SequenceEqual([_sysusersConfPath]));
         Assert.Contains(runner.Calls, c => c.Program == "systemctl" && c.Args.SequenceEqual(["daemon-reload"]));
         Assert.Contains(runner.Calls,
             c => c.Program == "systemctl" && c.Args.SequenceEqual(["enable", "sheath.service"]));
@@ -234,28 +213,14 @@ public sealed class LinuxServicePlatformTests : IDisposable
         Assert.Equal(explicitStateDir, outcome.EffectiveStateDirectory);
         Assert.False(File.Exists(staleFile));
         Assert.Equal("{\"a\":1}", File.ReadAllText(Path.Combine(_paths.SystemConfigDir, "00-base.json")));
-        Assert.Equal("{\"b\":2}", File.ReadAllText(Path.Combine(_paths.SystemConfigDir, "conf.d", "10-outbounds.json")));
+        Assert.Equal("{\"b\":2}",
+            File.ReadAllText(Path.Combine(_paths.SystemConfigDir, "conf.d", "10-outbounds.json")));
 
-        Assert.Contains(
-            runner.Calls,
-            c => c.Program == "runuser"
-                 && c.Args.SequenceEqual([
-                     "-u", "sing-box", "--", "test", "-w", explicitStateDir, "-a", "-x", explicitStateDir
-                 ])
-        );
-        Assert.Contains(
-            runner.Calls,
-            c => c.Program == "runuser"
-                 && c.Args.SequenceEqual([
-                     "-u", "sing-box", "--", _paths.SystemServiceBinaryPath, "check", "-C",
-                     _paths.SystemConfigDir, "-D", explicitStateDir
-                 ])
-        );
+        Assert.Equal(explicitStateDir, procPlatform.LastCheckedStateDir);
 
         string unitText = File.ReadAllText(_paths.SystemSystemdUnitPath);
         Assert.DoesNotContain("StateDirectory=sheath", unitText);
         Assert.Contains($" run -C {_paths.SystemConfigDir} -D {explicitStateDir}", unitText);
-        Assert.DoesNotContain(runner.Calls, c => c.Program == "systemd-sysusers");
         Assert.DoesNotContain(runner.Calls, c => c.Program == "systemctl" && c.Args.Contains("enable"));
     }
 
@@ -303,8 +268,10 @@ public sealed class LinuxServicePlatformTests : IDisposable
             {
                 showCount++;
                 return showCount < 2
-                    ? new ProcessResult(0, "ActiveState=activating\nSubState=start-pre\nMainPID=0\nNRestarts=0\n", string.Empty)
-                    : new ProcessResult(0, "ActiveState=active\nSubState=running\nMainPID=900\nNRestarts=0\n", string.Empty);
+                    ? new ProcessResult(0, "ActiveState=activating\nSubState=start-pre\nMainPID=0\nNRestarts=0\n",
+                        string.Empty)
+                    : new ProcessResult(0, "ActiveState=active\nSubState=running\nMainPID=900\nNRestarts=0\n",
+                        string.Empty);
             }
 
             return new ProcessResult(0, string.Empty, string.Empty);
@@ -318,12 +285,14 @@ public sealed class LinuxServicePlatformTests : IDisposable
         {
             if (program == "systemctl" && args.Contains("show"))
             {
-                return new ProcessResult(0, "ActiveState=failed\nSubState=failed\nMainPID=0\nNRestarts=1\n", string.Empty);
+                return new ProcessResult(0, "ActiveState=failed\nSubState=failed\nMainPID=0\nNRestarts=1\n",
+                    string.Empty);
             }
 
             if (program == "journalctl")
             {
-                return new ProcessResult(0, "FATAL[0000] configure tun interface: operation not permitted\n", string.Empty);
+                return new ProcessResult(0, "FATAL[0000] configure tun interface: operation not permitted\n",
+                    string.Empty);
             }
 
             return new ProcessResult(0, string.Empty, string.Empty);
@@ -339,7 +308,8 @@ public sealed class LinuxServicePlatformTests : IDisposable
         {
             if (program == "systemctl" && args.Contains("show"))
             {
-                return new ProcessResult(0, "ActiveState=activating\nSubState=auto-restart\nMainPID=0\nNRestarts=1\n", string.Empty);
+                return new ProcessResult(0, "ActiveState=activating\nSubState=auto-restart\nMainPID=0\nNRestarts=1\n",
+                    string.Empty);
             }
 
             if (program == "journalctl")
@@ -465,7 +435,6 @@ public sealed class LinuxServicePlatformTests : IDisposable
             runner,
             processPlatform,
             () => isPrivileged,
-            _sysusersConfPath,
             TimeSpan.FromMilliseconds(5)
         );
 

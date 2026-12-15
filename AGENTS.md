@@ -55,7 +55,9 @@
 5. **安全红线**：
    - 零本地 HTTP/TCP 监听端口（防 DNS Rebinding）。
    - 零接受外部动态 `bin_path` 或任意参数的提权 IPC 接口；采用“用户态自由演进 + 系统服务显式 `service re-pin` 锁定副本”模型：系统服务注册/更新时由管理员将已校验内核（及 Windows 托管宿主）复制并锁定 SHA-256 至系统受保护目录。
-   - Linux（Fedora 优先）：仅支持系统级 `systemd` 服务（`User=sing-box` + 对齐官方 `sing-box.service` 的 Capabilities：`CAP_NET_ADMIN`、`CAP_NET_RAW`、`CAP_NET_BIND_SERVICE`、`CAP_SYS_PTRACE`、`CAP_DAC_READ_SEARCH`，配置只读复制镜像至 `/etc/sheath/config/`）；`service install/remove/start/stop/restart` 强制显式提权（`sudo`）。
+   - Linux（Fedora 优先）：仅支持系统级 `systemd` 服务（对齐官方 `sing-box.service` 的 Capabilities：`CAP_NET_ADMIN`、
+     `CAP_NET_RAW`、`CAP_NET_BIND_SERVICE`、`CAP_SYS_PTRACE`、`CAP_DAC_READ_SEARCH`，配置只读复制镜像至
+     `/etc/sheath/config/`）；`service install/remove/start/stop/restart` 强制显式提权（`sudo`）。
    - Windows：单二进制 `_service --manifest <path>` 托管，Session 0 独立控制台 + `CREATE_NEW_PROCESS_GROUP` + Job Object + `CTRL_BREAK_EVENT` 优雅退出；状态管道强制 `PipeOptions.FirstPipeInstance` 与最小 DACL（严禁 `WorldSid`）。
 
 ---

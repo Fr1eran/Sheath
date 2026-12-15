@@ -254,25 +254,13 @@ internal sealed class ServiceManager(
             ? manifest.WorkingDirectory
             : null;
 
-        IReadOnlyList<string> warnings = await servicePlatform.ValidateSystemConfigAsync(
+        await EnsureConfigValidAsync(
             manifest.CoreBinaryPath,
             manifest.ConfigPath,
             manifest.IsConfigDirectory,
             workingDir,
             ct
         );
-
-        // If runuser was unavailable (fallback warning returned), still run SingBoxConfigChecker.
-        if (warnings.Count > 0)
-        {
-            await EnsureConfigValidAsync(
-                manifest.CoreBinaryPath,
-                manifest.ConfigPath,
-                manifest.IsConfigDirectory,
-                workingDir,
-                ct
-            );
-        }
     }
 
     private static void TryDeleteDirectoryIfEmpty(string directoryPath)

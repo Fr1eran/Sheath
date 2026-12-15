@@ -165,7 +165,6 @@ public sealed class ServiceManagerTests : IDisposable
         );
 
         var runner = new FakeProcessRunner(new ProcessResult(1, string.Empty, "check failed"));
-        platform.ValidateWarnings = ["runuser missing"];
         var manager = CreateManager(platform, runner: runner);
 
         CliCommandException startEx = await Assert.ThrowsAsync<CliCommandException>(() =>
@@ -351,7 +350,6 @@ internal sealed class FakeServicePlatform : IServicePlatform
     public List<string> Calls { get; } = [];
     public ServiceInstallRequest? LastInstallRequest { get; private set; }
     public IReadOnlyList<string> InstallWarnings { get; set; } = [];
-    public IReadOnlyList<string> ValidateWarnings { get; set; } = [];
     public string? EffectiveConfigPathOverride { get; set; }
     public int RestartCount { get; set; }
     public int LogsExitCode { get; set; }
@@ -441,18 +439,6 @@ internal sealed class FakeServicePlatform : IServicePlatform
     {
         Calls.Add($"logs:{follow}:{lines}");
         return Task.FromResult(LogsExitCode);
-    }
-
-    public Task<IReadOnlyList<string>> ValidateSystemConfigAsync(
-        string coreBinaryPath,
-        string configPath,
-        bool isConfigDirectory,
-        string? workingDirectory,
-        CancellationToken ct = default
-    )
-    {
-        Calls.Add($"validate:{coreBinaryPath}");
-        return Task.FromResult(ValidateWarnings);
     }
 
     public void SetInstalled(bool installed) => _installed = installed;

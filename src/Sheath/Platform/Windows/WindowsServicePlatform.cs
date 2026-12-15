@@ -2,9 +2,6 @@ namespace Sheath.Platform.Windows;
 
 internal sealed class WindowsServicePlatform : IServicePlatform
 {
-    private static PlatformNotSupportedException NotImplemented() =>
-        new("Windows service platform support is planned for M5.");
-
     public bool IsUnitInstalled() => throw NotImplemented();
 
     public Task<ServiceInstallOutcome> InstallAsync(
@@ -44,11 +41,6 @@ internal sealed class WindowsServicePlatform : IServicePlatform
         CancellationToken ct = default
     ) => throw NotImplemented();
 
-    public Task<IReadOnlyList<string>> ValidateSystemConfigAsync(
-        string coreBinaryPath,
-        string configPath,
-        bool isConfigDirectory,
-        string? workingDirectory,
-        CancellationToken ct = default
-    ) => throw NotImplemented();
+    private static PlatformNotSupportedException NotImplemented() =>
+        new("Windows service platform support is planned for M5.");
 }
