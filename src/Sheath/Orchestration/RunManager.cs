@@ -3,67 +3,38 @@ using Sheath.Platform;
 
 namespace Sheath.Orchestration;
 
-internal sealed class RuntimeAlreadyRunningException(int pid) : InvalidOperationException(
-    $"sing-box is already running (PID {pid}). Stop it first with 'sheath stop'."
-)
-{
-    public int Pid { get; } = pid;
-}
-
 internal sealed record RunRequest(
     string? ConfigFilePath = null,
     string? ConfigDirectoryPath = null,
     string? WorkingDirectory = null,
-    string? ProfileName = null,
-    bool Daemon = false,
     bool Elevate = false,
-    bool AllowInteractivePrompt = false
+    bool NonInteractive = false
 );
 
 internal sealed record RunResult(
-    bool Daemon,
     int ExitCode,
-    bool ElevationRequired = false,
-    int? Pid = null,
     string? ConfigPath = null,
     bool IsDirectory = false,
-    string? WorkingDirectory = null,
-    string? LogPath = null,
-    string? AppliedPendingVersion = null,
-    string? PendingWarning = null,
-    IReadOnlyList<string>? TailLines = null,
-    string? ElevatedPermissionHint = null
+    string? WorkingDirectory = null
 );
 
 internal sealed class RunManager(
     SheathPaths paths,
-    ConfigResolver configResolver,
-    CoreManager coreManager,
-    IProcessPlatform processPlatform,
-    IRuntimeBackend runtimeBackend,
-    string coreId = SheathPaths.DefaultCoreId,
-    TimeProvider? timeProvider = null,
-    TimeSpan? startupProbeDelay = null,
-    TimeSpan? fastExitThreshold = null
+    CoreBinaryResolver coreBinaryResolver,
+    IProcessPlatform processPlatform
 )
 {
-    private const long MaxLogFileBytes = 5L * 1024 * 1024;
-    private const int DetachedFastExitTailLines = 32;
-    internal const string MinimalCapabilitiesPermissionHint =
-        "sing-box already ran with minimal elevated capabilities (net_admin, net_bind_service, sys_ptrace, dac_read_search) and --no-new-privs. Remaining permission errors may be due to unsupported capabilities or read-only or root-owned paths.";
-
     private const UnixFileMode StateDirMode =
         UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
 
-    private const UnixFileMode StateFileMode =
-        UnixFileMode.UserRead | UnixFileMode.UserWrite;
-
-    private static readonly TimeSpan DefaultStartupProbeDelay = TimeSpan.FromMilliseconds(350);
-    private static readonly TimeSpan DefaultFastExitThreshold = TimeSpan.FromSeconds(5);
-
-    private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
-    private readonly TimeSpan _startupProbeDelay = startupProbeDelay ?? DefaultStartupProbeDelay;
-    private readonly TimeSpan _fastExitThreshold = fastExitThreshold ?? DefaultFastExitThreshold;
+    public RunManager(
+        SheathPaths paths,
+        CoreManager coreManager,
+        IProcessPlatform processPlatform
+    ) : this(paths, new CoreBinaryResolver(paths), processPlatform)
+    {
+        ArgumentNullException.ThrowIfNull(coreManager);
+    }
 
     public async Task<RunResult> RunAsync(RunRequest request, CancellationToken ct = default)
     {
@@ -71,234 +42,63 @@ internal sealed class RunManager(
 
         processPlatform.EnsureNotSudoInvocation();
 
-        string stateDir = paths.GetCoreStateDir(coreId);
-        string logPath = paths.GetRunLogFilePath(coreId);
-        IReadOnlyList<string>? userWritableFilesOnly = request.Elevate
-            ? [
-                paths.GetRunLockFilePath(coreId),
-                paths.GetRunStateFilePath(coreId),
-                logPath,
-                $"{logPath}.1",
-            ]
-            : null;
-        processPlatform.EnsureStateDirectoryWritable(stateDir, userWritableFilesOnly);
+        string stateDir = paths.StateDir;
+        processPlatform.EnsureStateDirectoryWritable(stateDir);
 
-        ResolvedConfig config = await configResolver.ResolveAsync(
+        (string Path, bool IsDirectory) config = ResolveConfig(
             request.ConfigFilePath,
-            request.ConfigDirectoryPath,
-            request.ProfileName,
-            selectProfileAsync: null,
-            ct
+            request.ConfigDirectoryPath
         );
 
         string workingDirectory = !string.IsNullOrWhiteSpace(request.WorkingDirectory)
             ? Path.GetFullPath(request.WorkingDirectory.Trim())
             : stateDir;
 
-        if (!string.IsNullOrWhiteSpace(request.WorkingDirectory) && !Directory.Exists(workingDirectory))
-        {
-            throw new DirectoryNotFoundException($"Working directory does not exist: '{workingDirectory}'.");
-        }
-
-        if (request.Elevate)
-        {
-            RuntimeStatusSnapshot preProbe = await runtimeBackend.ProbeAsync(ct);
-            if (preProbe.IsRunning)
-            {
-                throw new RuntimeAlreadyRunningException(preProbe.Pid!.Value);
-            }
-
-            await processPlatform.ValidateElevationCredentialsAsync(request.AllowInteractivePrompt, ct);
-        }
-
-        CoreExecutionPreparationResult preparation;
-
-        await using (FileLock _ = await FileLock.AcquireAsync(paths.GetRunLockFilePath(coreId), ct: ct))
-        {
-            RuntimeStatusSnapshot existing = await runtimeBackend.ProbeAsync(ct);
-            if (existing.IsRunning)
-            {
-                throw new RuntimeAlreadyRunningException(existing.Pid!.Value);
-            }
-
-            if (existing.IsStale)
-            {
-                StoreHelper.TryDeleteFile(paths.GetRunStateFilePath(coreId));
-            }
-
-            preparation = await coreManager.PrepareForExecutionUnlockedAsync(ct);
-            StoreHelper.EnsureDirectory(stateDir, StateDirMode);
-
-            if (request.Daemon)
-            {
-                PrepareRunLogFile(logPath);
-
-                string[] daemonArgs = BuildSingBoxRunArguments(config, workingDirectory);
-                DetachedStartResult started;
-                (long StartTimeTicks, long RssBytes)? probe;
-                try
-                {
-                    started = await processPlatform.StartDetachedAsync(
-                        preparation.CoreBinary.BinaryPath,
-                        daemonArgs,
-                        workingDirectory,
-                        logPath,
-                        request.Elevate,
-                        ct
-                    );
-
-                    if (_startupProbeDelay > TimeSpan.Zero)
-                    {
-                        await Task.Delay(_startupProbeDelay, ct);
-                    }
-
-                    probe = processPlatform.ProbeProcess(started.Pid);
-                }
-                catch (DetachedProcessStartException ex)
-                {
-                    IReadOnlyList<string> tailLines = await DetachedProcessBackend.ReadTailLinesAsync(
-                        logPath,
-                        DetachedFastExitTailLines,
-                        ct
-                    );
-                    if (!ex.PidCaptured && tailLines.Count == 0)
-                    {
-                        throw;
-                    }
-
-                    return BuildDaemonFastExitResult(
-                        config,
-                        workingDirectory,
-                        logPath,
-                        preparation,
-                        request.Elevate,
-                        tailLines
-                    );
-                }
-
-                if (probe is null || probe.Value.StartTimeTicks != started.StartTimeTicks)
-                {
-                    IReadOnlyList<string> tailLines = await DetachedProcessBackend.ReadTailLinesAsync(
-                        logPath,
-                        DetachedFastExitTailLines,
-                        ct
-                    );
-                    return BuildDaemonFastExitResult(
-                        config,
-                        workingDirectory,
-                        logPath,
-                        preparation,
-                        request.Elevate,
-                        tailLines
-                    );
-                }
-
-                RunStateDto runState = new()
-                {
-                    SchemaVersion = SheathJsonContext.SupportedSchemaVersion,
-                    Pid = started.Pid,
-                    StartTimeTicks = started.StartTimeTicks,
-                    ConfigPath = config.Path,
-                    IsDirectory = config.IsDirectory,
-                    WorkingDirectory = workingDirectory,
-                    Elevated = request.Elevate,
-                    LogPath = logPath,
-                    StartedAtUtc = _timeProvider.GetUtcNow(),
-                    CoreVersion = preparation.CoreBinary.Version,
-                    CoreChannel = preparation.CoreBinary.Channel,
-                };
-
-                await StoreHelper.SaveJsonAsync(
-                    paths.GetRunStateFilePath(coreId),
-                    runState,
-                    SheathJsonContext.Default.RunStateDto,
-                    fileUnixMode: StateFileMode,
-                    directoryUnixMode: StateDirMode,
-                    ct: ct
-                );
-
-                return new RunResult(
-                    Daemon: true,
-                    ExitCode: 0,
-                    Pid: started.Pid,
-                    ConfigPath: config.Path,
-                    IsDirectory: config.IsDirectory,
-                    WorkingDirectory: workingDirectory,
-                    LogPath: logPath,
-                    AppliedPendingVersion: preparation.AppliedPendingVersion,
-                    PendingWarning: preparation.PendingWarning
-                );
-            }
-        }
+        ResolvedCoreBinary coreBinary = await coreBinaryResolver.ResolveAsync(ct: ct);
+        StoreHelper.EnsureDirectory(stateDir, StateDirMode);
 
         string[] foregroundArgs = BuildSingBoxRunArguments(config, workingDirectory);
-        ForegroundRunResult fg = await processPlatform.RunForegroundAsync(
-            preparation.CoreBinary.BinaryPath,
+        int exitCode = await processPlatform.RunForegroundAsync(
+            coreBinary.BinaryPath,
             foregroundArgs,
             workingDirectory,
             request.Elevate,
+            request.NonInteractive,
             ct
         );
 
-        bool matchesPermissionDenied =
-            fg.ExitCode != 0
-            && processPlatform.MatchesPermissionDeniedSignature(fg.TailLines);
-
-        bool fgElevationRequired =
-            !request.Elevate
-            && fg.Elapsed < _fastExitThreshold
-            && matchesPermissionDenied;
-
-        string? elevatedPermissionHint =
-            request.Elevate && matchesPermissionDenied
-                ? MinimalCapabilitiesPermissionHint
-                : null;
-
         return new RunResult(
-            Daemon: false,
-            ExitCode: fg.ExitCode,
-            ElevationRequired: fgElevationRequired,
+            ExitCode: exitCode,
             ConfigPath: config.Path,
             IsDirectory: config.IsDirectory,
-            WorkingDirectory: workingDirectory,
-            AppliedPendingVersion: preparation.AppliedPendingVersion,
-            PendingWarning: preparation.PendingWarning,
-            TailLines: fg.TailLines,
-            ElevatedPermissionHint: elevatedPermissionHint
+            WorkingDirectory: workingDirectory
         );
     }
 
-    private RunResult BuildDaemonFastExitResult(
-        ResolvedConfig config,
-        string workingDirectory,
-        string logPath,
-        CoreExecutionPreparationResult preparation,
-        bool elevated,
-        IReadOnlyList<string> tailLines
+    private static (string Path, bool IsDirectory) ResolveConfig(
+        string? configFilePath,
+        string? configDirectoryPath
     )
     {
-        bool matchesPermissionDenied = processPlatform.MatchesPermissionDeniedSignature(tailLines);
-        bool elevationRequired = !elevated && matchesPermissionDenied;
-        string? elevatedPermissionHint = elevated && matchesPermissionDenied
-            ? MinimalCapabilitiesPermissionHint
-            : null;
+        bool hasFile = !string.IsNullOrWhiteSpace(configFilePath);
+        bool hasDir = !string.IsNullOrWhiteSpace(configDirectoryPath);
 
-        return new RunResult(
-            Daemon: true,
-            ExitCode: 1,
-            ElevationRequired: elevationRequired,
-            ConfigPath: config.Path,
-            IsDirectory: config.IsDirectory,
-            WorkingDirectory: workingDirectory,
-            LogPath: logPath,
-            AppliedPendingVersion: preparation.AppliedPendingVersion,
-            PendingWarning: preparation.PendingWarning,
-            TailLines: tailLines,
-            ElevatedPermissionHint: elevatedPermissionHint
-        );
+        if (hasFile && hasDir)
+        {
+            throw new ArgumentException("Cannot specify both '-c/--config' and '-C/--config-directory'.");
+        }
+
+        if (!hasFile && !hasDir)
+        {
+            throw new ArgumentException("Specify '-c/--config' or '-C/--config-directory'.");
+        }
+
+        return hasFile
+            ? (Path.GetFullPath(configFilePath!.Trim()), false)
+            : (Path.GetFullPath(configDirectoryPath!.Trim()), true);
     }
 
-    private static string[] BuildSingBoxRunArguments(ResolvedConfig config, string workingDirectory) =>
+    private static string[] BuildSingBoxRunArguments((string Path, bool IsDirectory) config, string workingDirectory) =>
     [
         "run",
         config.IsDirectory ? "-C" : "-c",
@@ -306,31 +106,4 @@ internal sealed class RunManager(
         "-D",
         workingDirectory,
     ];
-
-    private static void PrepareRunLogFile(string logPath)
-    {
-        string? dir = Path.GetDirectoryName(logPath);
-        if (!string.IsNullOrEmpty(dir))
-        {
-            StoreHelper.EnsureDirectory(dir, StateDirMode);
-        }
-
-        if (File.Exists(logPath) && new FileInfo(logPath).Length > MaxLogFileBytes)
-        {
-            File.Move(logPath, $"{logPath}.1", overwrite: true);
-        }
-
-        FileStreamOptions options = new()
-        {
-            Mode = FileMode.Create,
-            Access = FileAccess.Write,
-            Share = FileShare.ReadWrite | FileShare.Delete,
-        };
-        if (!OperatingSystem.IsWindows())
-        {
-            options.UnixCreateMode = StateFileMode;
-        }
-
-        using var _ = new FileStream(logPath, options);
-    }
 }

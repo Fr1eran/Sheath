@@ -9,8 +9,7 @@ internal enum CoreSource
 
 internal sealed record LocatedCore(
     string BinaryPath,
-    CoreSource Source,
-    CoreChannel? Channel = null
+    CoreSource Source
 );
 
 internal sealed class CoreLocator(
@@ -19,16 +18,15 @@ internal sealed class CoreLocator(
     IReadOnlyList<string>? defaultCandidatesOverride = null)
 {
     public LocatedCore? Locate(
-        CoreChannel activeChannel,
-        bool preferSystemCore = false,
-        string coreId = SheathPaths.DefaultCoreId)
+        string? currentVersion = null,
+        bool preferSystemCore = false)
     {
-        if (!preferSystemCore)
+        if (!preferSystemCore && !string.IsNullOrWhiteSpace(currentVersion))
         {
-            var managedPath = paths.GetChannelCurrentBinaryPath(activeChannel, coreId);
+            var managedPath = paths.GetCoreVersionBinaryPath(currentVersion);
             if (IsRunnableFile(managedPath))
             {
-                return new LocatedCore(managedPath, CoreSource.Managed, activeChannel);
+                return new LocatedCore(managedPath, CoreSource.Managed);
             }
         }
 

@@ -112,10 +112,10 @@ internal static class TestCoreHelpers
             return;
         }
 
-        string versionDir = paths.GetChannelVersionDir(CoreChannel.Stable, version);
+        string versionDir = paths.GetCoreVersionDir(version);
         Directory.CreateDirectory(versionDir);
 
-        string binaryPath = paths.GetChannelVersionBinaryPath(CoreChannel.Stable, version);
+        string binaryPath = paths.GetCoreVersionBinaryPath(version);
         byte[] dummyBytes = Encoding.UTF8.GetBytes($"dummy-{version}");
         await File.WriteAllBytesAsync(binaryPath, dummyBytes, ct);
         File.SetUnixFileMode(
@@ -124,7 +124,6 @@ internal static class TestCoreHelpers
 
         string sha256 = Convert.ToHexStringLower(SHA256.HashData(dummyBytes));
         var coreStore = new CoreStore(paths);
-        await coreStore.RegisterInstalledAsync(CoreChannel.Stable, version, sha256, ct: ct);
-        await coreStore.ActivateAsync(CoreChannel.Stable, version, switchActiveChannel: true, ct: ct);
+        await coreStore.CommitInstallAsync(version, sha256, ct: ct);
     }
 }

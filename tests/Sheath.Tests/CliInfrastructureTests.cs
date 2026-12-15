@@ -136,21 +136,12 @@ public sealed class CliInfrastructureTests : IDisposable
     }
 
     [Fact]
-    public async Task CliOutput_Prompts_WhenCannotPrompt_ThrowExitCode2WithHint()
+    public async Task CliOutput_PromptConfirmAsync_WhenCannotPrompt_ThrowsExitCode2WithHint()
     {
         using var stdout = new StringWriter();
         using var stderr = new StringWriter();
         var output = new CliOutput(stdout, stderr, isInputRedirected: true);
         var ct = TestContext.Current.CancellationToken;
-
-        var selectEx = await Assert.ThrowsAsync<CliCommandException>(() =>
-            output.PromptSelectAsync(
-                "Pick profile",
-                ["a", "b"],
-                "Pass --profile <name>.",
-                ct: ct));
-        Assert.Equal(ExitCodes.InvalidArguments, selectEx.ExitCode);
-        Assert.Equal("Pass --profile <name>.", selectEx.Hint);
 
         var confirmEx = await Assert.ThrowsAsync<CliCommandException>(() =>
             output.PromptConfirmAsync(
@@ -399,11 +390,6 @@ public sealed class CliInfrastructureTests : IDisposable
         Assert.Equal(ExitCodes.PermissionDenied, permCode);
         Assert.Contains("ERROR: denied", permErr);
 
-        (int disambigCode, string disambigErr) = await InvokeThrowingAsync(
-            new ConfigDisambiguationRequiredException([]));
-        Assert.Equal(ExitCodes.InvalidArguments, disambigCode);
-        Assert.Contains("ERROR:", disambigErr);
-
         (int win32Code, string win32Err) = await InvokeThrowingAsync(new Win32Exception("exec failed"));
         Assert.Equal(ExitCodes.GeneralError, win32Code);
         Assert.Contains("ERROR: exec failed", win32Err);
@@ -497,10 +483,7 @@ public sealed class CliInfrastructureTests : IDisposable
             Assert.IsType<LinuxProcessPlatform>(runtime.ProcessPlatform);
         }
 
-        Assert.IsType<DetachedProcessBackend>(runtime.RuntimeBackend);
-        Assert.Equal(SheathPaths.DefaultCoreId, runtime.CoreId);
         Assert.NotNull(runtime.CreateCoreManager());
-        Assert.NotNull(runtime.CreateConfigResolver());
         Assert.NotNull(runtime.CreateRunManager());
     }
 }

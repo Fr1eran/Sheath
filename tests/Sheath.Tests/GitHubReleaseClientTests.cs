@@ -109,7 +109,7 @@ public sealed class GitHubReleaseClientTests : IDisposable
         var client = new GitHubReleaseClient(httpClient);
 
         GitHubReleaseDto release = await client.GetLatestReleaseAsync(
-            CoreChannel.Stable,
+            includePrerelease: false,
             TestContext.Current.CancellationToken);
 
         Assert.Equal("v1.14.0", release.TagName);
@@ -134,7 +134,7 @@ public sealed class GitHubReleaseClientTests : IDisposable
         var client = new GitHubReleaseClient(httpClient);
 
         await Assert.ThrowsAsync<InvalidDataException>(() =>
-            client.GetLatestReleaseAsync(CoreChannel.Stable, TestContext.Current.CancellationToken));
+            client.GetLatestReleaseAsync(includePrerelease: false, TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -154,7 +154,7 @@ public sealed class GitHubReleaseClientTests : IDisposable
         var client = new GitHubReleaseClient(httpClient);
 
         GitHubReleaseDto selected = await client.GetLatestReleaseAsync(
-            CoreChannel.Unstable,
+            includePrerelease: true,
             TestContext.Current.CancellationToken);
 
         Assert.Equal("v1.15.0-alpha.8", selected.TagName);
@@ -204,7 +204,7 @@ public sealed class GitHubReleaseClientTests : IDisposable
         var client = new GitHubReleaseClient(httpClient);
 
         GitHubReleaseDto selected = await client.GetLatestReleaseAsync(
-            CoreChannel.Unstable,
+            includePrerelease: true,
             TestContext.Current.CancellationToken);
 
         Assert.Equal("v1.15.0-alpha.1", selected.TagName);
@@ -239,7 +239,7 @@ public sealed class GitHubReleaseClientTests : IDisposable
         var client = new GitHubReleaseClient(httpClient);
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            client.GetLatestReleaseAsync(CoreChannel.Unstable, TestContext.Current.CancellationToken));
+            client.GetLatestReleaseAsync(includePrerelease: true, TestContext.Current.CancellationToken));
 
         Assert.Equal(5, handler.Requests.Count);
     }
@@ -259,7 +259,7 @@ public sealed class GitHubReleaseClientTests : IDisposable
         var client = new GitHubReleaseClient(httpClient);
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            client.GetLatestReleaseAsync(CoreChannel.Unstable, TestContext.Current.CancellationToken));
+            client.GetLatestReleaseAsync(includePrerelease: true, TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -317,8 +317,8 @@ public sealed class GitHubReleaseClientTests : IDisposable
 
         Assert.Null(httpClient.DefaultRequestHeaders.Authorization);
 
-        await client.GetLatestReleaseAsync(CoreChannel.Stable, TestContext.Current.CancellationToken);
-        await client.GetLatestReleaseAsync(CoreChannel.Unstable, TestContext.Current.CancellationToken);
+        await client.GetLatestReleaseAsync(includePrerelease: false, TestContext.Current.CancellationToken);
+        await client.GetLatestReleaseAsync(includePrerelease: true, TestContext.Current.CancellationToken);
         await client.GetReleaseAsync("1.14.0", TestContext.Current.CancellationToken);
 
         string directDest = Path.Combine(_tempRoot, "direct.bin");
@@ -376,7 +376,7 @@ public sealed class GitHubReleaseClientTests : IDisposable
         var client = new GitHubReleaseClient(httpClient);
 
         HttpRequestException ex = await Assert.ThrowsAsync<HttpRequestException>(() =>
-            client.GetLatestReleaseAsync(CoreChannel.Stable, TestContext.Current.CancellationToken));
+            client.GetLatestReleaseAsync(includePrerelease: false, TestContext.Current.CancellationToken));
 
         Assert.Equal(statusCode, ex.StatusCode);
         Assert.Contains("GITHUB_TOKEN", ex.Message, StringComparison.Ordinal);

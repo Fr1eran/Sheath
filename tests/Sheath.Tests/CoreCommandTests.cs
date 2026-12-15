@@ -27,20 +27,12 @@ public sealed class CoreCommandTests : IDisposable
 
     public static TheoryData<string[]> MutuallyExclusiveCases => new()
     {
-        new[] { "core", "install", "--stable", "--unstable" },
         new[] { "core", "install", "--mirror", "https://mirror.example/", "--no-mirror" },
-        new[] { "core", "upgrade", "--stable", "--unstable" },
-        new[] { "core", "upgrade", "--apply", "--defer" },
-        new[] { "core", "upgrade", "--mirror", "https://mirror.example/", "--no-mirror" },
-        new[] { "core", "list", "--stable", "--unstable" },
-        new[] { "core", "use", "1.14.0", "--stable" },
-        new[] { "core", "use", "--stable", "--unstable" },
+        new[] { "core", "use" },
+        new[] { "core", "use", "1.14.0", "--previous" },
+        new[] { "core", "use", "1.14.0", "--system" },
         new[] { "core", "use", "--previous", "--system" },
         new[] { "core", "install", "--mirror", "" },
-        new[] { "core", "upgrade", "--mirror", "   " },
-        new[] { "core", "verify", "--stable", "--unstable" },
-        new[] { "core", "downgrade", "--stable", "--unstable" },
-        new[] { "core", "cleanup", "--stable", "--unstable" },
     };
 
     public void Dispose()
@@ -62,19 +54,38 @@ public sealed class CoreCommandTests : IDisposable
     }
 
     [Fact]
-    public async Task CoreUse_WithoutTargetInNonInteractiveMode_Returns1WhenEmptyAnd2WhenPopulated()
+    public async Task CoreUse_WithoutTarget_ReturnsExitCode2WithUsageHint()
     {
         CommandResult emptyResult = await InvokeAsync(["core", "use"]);
-        Assert.Equal(ExitCodes.GeneralError, emptyResult.ExitCode);
-        Assert.Contains("No managed sing-box versions are installed", emptyResult.Stderr, StringComparison.Ordinal);
+        Assert.Equal(ExitCodes.InvalidArguments, emptyResult.ExitCode);
+        string normalizedStderr = string.Join(
+            ' ',
+            emptyResult.Stderr.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        Assert.Contains("Specify '<version>', '--previous', or '--system'", normalizedStderr, StringComparison.Ordinal);
 
         var store = new CoreStore(_paths);
-        await SeedInstalledVersionAsync(store, CoreChannel.Stable, "1.14.0", "bin",
+        await SeedInstalledVersionAsync(store, "1.14.0", "bin",
             TestContext.Current.CancellationToken);
 
         CommandResult populatedResult = await InvokeAsync(["core", "use"]);
         Assert.Equal(ExitCodes.InvalidArguments, populatedResult.ExitCode);
         Assert.Contains("ERROR:", populatedResult.Stderr, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CoreCommand_ExposesOnlyFourSubcommands()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var yesOption = new Option<bool>("--yes", "-y") { Recursive = true };
+        var runtime = new SheathRuntime(paths: _paths, output: new CliOutput(TextWriter.Null, TextWriter.Null, isInputRedirected: true));
+        Command core = CoreCommand.Build(runtime, yesOption);
+
+        string[] names = [.. core.Subcommands.Select(static c => c.Name)];
+        Assert.Equal(["install", "list", "use", "cleanup"], names);
     }
 
     [Fact]
@@ -92,27 +103,22 @@ public sealed class CoreCommandTests : IDisposable
             TestContext.Current.CancellationToken);
 
         Assert.Equal(ExitCodes.Success, exitCode);
-        Assert.Contains("Active channel", stdout.ToString(), StringComparison.Ordinal);
+        Assert.Contains("Core mode", stdout.ToString(), StringComparison.Ordinal);
         Assert.False(File.Exists(_paths.SettingsFilePath));
     }
 
     [Fact]
     public async Task List_SortsVersionsDescendingViaSemVerAndShowsExternalInfo()
     {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         CancellationToken ct = TestContext.Current.CancellationToken;
         var store = new CoreStore(_paths);
-        await SeedInstalledVersionAsync(store, CoreChannel.Stable, "1.14.0", "b0", ct);
-        await SeedInstalledVersionAsync(store, CoreChannel.Stable, "1.14.2", "b2", ct);
-        await SeedInstalledVersionAsync(store, CoreChannel.Stable, "1.14.10", "b10", ct);
-        await SeedInstalledVersionAsync(store, CoreChannel.Unstable, "1.15.0-alpha.1", "u1", ct);
+        await SeedInstalledVersionAsync(store, "1.14.0", "b0", ct);
+        await SeedInstalledVersionAsync(store, "1.14.2", "b2", ct);
+        await SeedInstalledVersionAsync(store, "1.14.10", "b10", ct);
+        await SeedInstalledVersionAsync(store, "1.15.0-alpha.1", "u1", ct);
 
-        await store.ActivateAsync(CoreChannel.Stable, "1.14.2", ct: ct);
-        await store.ActivateAsync(CoreChannel.Stable, "1.14.10", ct: ct);
+        await store.ActivateAsync("1.14.2", ct);
+        await store.ActivateAsync("1.14.10", ct);
 
         CommandResult result = await InvokeAsync(["core", "list"]);
 
@@ -130,99 +136,71 @@ public sealed class CoreCommandTests : IDisposable
     [Fact]
     public async Task Use_System_SetsPreferSystemCoreWithoutDeletingManagedCores()
     {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         CancellationToken ct = TestContext.Current.CancellationToken;
         var store = new CoreStore(_paths);
-        await SeedInstalledVersionAsync(store, CoreChannel.Stable, "1.14.0", "b0", ct);
-        await store.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
+        await SeedInstalledVersionAsync(store, "1.14.0", "b0", ct);
+        await store.ActivateAsync("1.14.0", ct);
 
         CommandResult result = await InvokeAsync(["core", "use", "--system"]);
 
         Assert.Equal(ExitCodes.Success, result.ExitCode);
         SheathSettingsDto settings = await new SettingsStore(_paths).LoadAsync(ct);
-        Assert.True(SettingsStore.GetPreferSystemCore(settings));
-        Assert.True(File.Exists(_paths.GetChannelVersionBinaryPath(CoreChannel.Stable, "1.14.0")));
+        Assert.True(settings.PreferSystemCore);
+        Assert.True(File.Exists(_paths.GetCoreVersionBinaryPath("1.14.0")));
     }
 
     [Fact]
-    public async Task Use_Version_SwitchesChannelAndClearsPreferSystemCore()
+    public async Task Use_Version_ActivatesVersionAndClearsPreferSystemCore()
     {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         CancellationToken ct = TestContext.Current.CancellationToken;
         var store = new CoreStore(_paths);
-        await SeedInstalledVersionAsync(store, CoreChannel.Stable, "1.14.0", "s0", ct);
-        await SeedInstalledVersionAsync(store, CoreChannel.Unstable, "1.15.0-rc.1", "u0", ct);
-        await store.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
-        await new SettingsStore(_paths).SetPreferSystemCoreAsync(true, ct: ct);
+        await SeedInstalledVersionAsync(store, "1.14.0", "s0", ct);
+        await SeedInstalledVersionAsync(store, "1.15.0-rc.1", "u0", ct);
+        await store.ActivateAsync("1.14.0", ct);
+        await new SettingsStore(_paths).SetPreferSystemCoreAsync(true, ct);
 
         CommandResult result = await InvokeAsync(["core", "use", "v1.15.0-rc.1"]);
 
         Assert.Equal(ExitCodes.Success, result.ExitCode);
         CoreManifestDto manifest = await store.LoadManifestAsync(ct);
         SheathSettingsDto settings = await new SettingsStore(_paths).LoadAsync(ct);
-        Assert.Equal(CoreChannel.Unstable, manifest.ActiveChannel);
-        Assert.Equal("1.15.0-rc.1", manifest.Unstable.CurrentVersion);
-        Assert.False(SettingsStore.GetPreferSystemCore(settings));
-    }
-
-    [Fact]
-    public async Task Use_ChannelFlag_WhenChannelEmpty_ReturnsExitCode1()
-    {
-        CommandResult result = await InvokeAsync(["core", "use", "--unstable"]);
-
-        Assert.Equal(ExitCodes.GeneralError, result.ExitCode);
-        Assert.Contains("ERROR:", result.Stderr, StringComparison.Ordinal);
+        Assert.Equal("1.15.0-rc.1", manifest.CurrentVersion);
+        Assert.False(settings.PreferSystemCore);
     }
 
     [Fact]
     public async Task Cleanup_DryRun_Yes_AndNonTtyBehavior()
     {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         CancellationToken ct = TestContext.Current.CancellationToken;
         var store = new CoreStore(_paths);
-        await SeedInstalledVersionAsync(store, CoreChannel.Stable, "1.14.0", "b0", ct);
-        await SeedInstalledVersionAsync(store, CoreChannel.Stable, "1.14.1", "b1", ct);
-        await SeedInstalledVersionAsync(store, CoreChannel.Stable, "1.14.2", "b2", ct);
-        await SeedInstalledVersionAsync(store, CoreChannel.Stable, "1.14.3", "b3", ct);
-        await store.ActivateAsync(CoreChannel.Stable, "1.14.1", ct: ct);
-        await store.ActivateAsync(CoreChannel.Stable, "1.14.2", ct: ct); // previous = 1.14.1
-        await store.StagePendingAsync(CoreChannel.Stable, "1.14.3", ct); // pending = 1.14.3
+        await SeedInstalledVersionAsync(store, "1.14.0", "b0", ct);
+        await SeedInstalledVersionAsync(store, "1.14.1", "b1", ct);
+        await SeedInstalledVersionAsync(store, "1.14.2", "b2", ct);
+        await store.ActivateAsync("1.14.1", ct);
+        await store.ActivateAsync("1.14.2", ct); // previous = 1.14.1
 
         // 1. --dry-run succeeds and keeps all versions
         CommandResult dryRunResult = await InvokeAsync(["core", "cleanup", "--dry-run"]);
         Assert.Equal(ExitCodes.Success, dryRunResult.ExitCode);
         Assert.Contains("1.14.0", dryRunResult.Stdout, StringComparison.Ordinal);
         Assert.Contains("1.14.1", dryRunResult.Stdout, StringComparison.Ordinal);
-        Assert.Equal(4, (await store.LoadManifestAsync(ct)).Stable.Versions.Count);
+        Assert.Equal(3, (await store.LoadManifestAsync(ct)).Versions.Count);
 
         // 2. Non-TTY without -y returns exit code 2 and preserves files
         CommandResult nonTtyResult = await InvokeAsync(["core", "cleanup"]);
         Assert.Equal(ExitCodes.InvalidArguments, nonTtyResult.ExitCode);
-        Assert.Equal(4, (await store.LoadManifestAsync(ct)).Stable.Versions.Count);
+        Assert.Equal(3, (await store.LoadManifestAsync(ct)).Versions.Count);
 
-        // 3. Global -y removes 1.14.0 & 1.14.1 (previous) while keeping current (1.14.2) & pending (1.14.3)
+        // 3. Global -y removes 1.14.0 & 1.14.1 (previous) while keeping current (1.14.2)
         CommandResult yesResult = await InvokeAsync(["-y", "core", "cleanup"]);
         Assert.Equal(ExitCodes.Success, yesResult.ExitCode);
 
         CoreManifestDto afterCleanup = await store.LoadManifestAsync(ct);
-        Assert.Equal(2, afterCleanup.Stable.Versions.Count);
-        Assert.False(afterCleanup.Stable.Versions.ContainsKey("1.14.0"));
-        Assert.False(afterCleanup.Stable.Versions.ContainsKey("1.14.1"));
-        Assert.True(afterCleanup.Stable.Versions.ContainsKey("1.14.2"));
-        Assert.True(afterCleanup.Stable.Versions.ContainsKey("1.14.3"));
-        Assert.Null(afterCleanup.Stable.PreviousVersion);
+        Assert.Single(afterCleanup.Versions);
+        Assert.False(afterCleanup.Versions.ContainsKey("1.14.0"));
+        Assert.False(afterCleanup.Versions.ContainsKey("1.14.1"));
+        Assert.True(afterCleanup.Versions.ContainsKey("1.14.2"));
+        Assert.Null(afterCleanup.PreviousVersion);
     }
 
     [Fact]
@@ -237,11 +215,11 @@ public sealed class CoreCommandTests : IDisposable
         var store = new CoreStore(_paths);
         for (int i = 0; i < 6; i++)
         {
-            await SeedInstalledVersionAsync(store, CoreChannel.Stable, $"1.14.{i}", $"old-{i}", ct);
+            await SeedInstalledVersionAsync(store, $"1.14.{i}", $"old-{i}", ct);
             await Task.Delay(5, ct);
         }
 
-        await store.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
+        await store.ActivateAsync("1.14.0", ct);
 
         byte[] binaryBytes = "sing-box-1.14.9-binary"u8.ToArray();
         (string assetName, byte[] archiveBytes, string archiveSha) =
@@ -277,24 +255,15 @@ public sealed class CoreCommandTests : IDisposable
 
         Assert.Equal(ExitCodes.Success, result.ExitCode);
         CoreManifestDto manifest = await store.LoadManifestAsync(ct);
-        Assert.Equal("1.14.9", manifest.Stable.CurrentVersion);
-        Assert.Equal("1.14.0", manifest.Stable.PreviousVersion);
-        Assert.Equal(5, manifest.Stable.Versions.Count);
-        Assert.True(File.Exists(_paths.GetChannelCurrentBinaryPath(CoreChannel.Stable)));
-        Assert.True(File.Exists(_paths.SettingsFilePath));
-
-        using JsonDocument settingsDoc = JsonDocument.Parse(await File.ReadAllTextAsync(_paths.SettingsFilePath, ct));
-        Assert.Equal(
-            5,
-            settingsDoc.RootElement
-                .GetProperty("cores")
-                .GetProperty("sing-box")
-                .GetProperty("max_keep_versions")
-                .GetInt32());
+        Assert.Equal("1.14.9", manifest.CurrentVersion);
+        Assert.Equal("1.14.0", manifest.PreviousVersion);
+        Assert.Equal(5, manifest.Versions.Count);
+        Assert.True(File.Exists(_paths.GetCoreVersionBinaryPath("1.14.9")));
+        Assert.False(File.Exists(_paths.SettingsFilePath));
     }
 
     [Fact]
-    public async Task InstallAndUpgrade_NegativeMaxKeepVersions_ReturnsExitCode1()
+    public async Task Install_NegativeMaxKeepVersions_ReturnsExitCode1()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         Directory.CreateDirectory(_paths.ConfigRoot);
@@ -303,9 +272,7 @@ public sealed class CoreCommandTests : IDisposable
             """
             {
               "schema_version": 1,
-              "cores": {
-                "sing-box": { "max_keep_versions": -1 }
-              }
+              "max_keep_versions": -1
             }
             """,
             ct);
@@ -323,23 +290,12 @@ public sealed class CoreCommandTests : IDisposable
         Assert.Equal(ExitCodes.GeneralError, installResult.ExitCode);
         Assert.Contains("max_keep_versions", installResult.Stderr, StringComparison.Ordinal);
 
-        CommandResult upgradeResult = await InvokeAsync(
-            ["core", "upgrade"],
-            () => new HttpClient(handler, disposeHandler: false));
-        Assert.Equal(ExitCodes.GeneralError, upgradeResult.ExitCode);
-        Assert.Contains("max_keep_versions", upgradeResult.Stderr, StringComparison.Ordinal);
-
         Assert.Equal(0, httpCalls);
     }
 
     [Fact]
-    public async Task Install_FreshUnstableFirstSetsActiveChannel_SubsequentStableKeepsUnstable()
+    public async Task Install_PrereleaseAndStable_ActivatesLatestInstalled()
     {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         CancellationToken ct = TestContext.Current.CancellationToken;
         byte[] unstableBytes = "unstable-bin"u8.ToArray();
         (string unstableAsset, byte[] unstableArchive, string unstableSha) =
@@ -386,26 +342,24 @@ public sealed class CoreCommandTests : IDisposable
         });
 
         CommandResult first = await InvokeAsync(
-            ["core", "install", "--unstable"],
+            ["core", "install", "--pre"],
             () => new HttpClient(handler, disposeHandler: false),
             runner);
         Assert.Equal(ExitCodes.Success, first.ExitCode);
 
         var store = new CoreStore(_paths);
-        Assert.Equal(CoreChannel.Unstable, (await store.LoadManifestAsync(ct)).ActiveChannel);
+        Assert.Equal("1.15.0-rc.1", (await store.LoadManifestAsync(ct)).CurrentVersion);
 
         CommandResult second = await InvokeAsync(
-            ["core", "install", "--stable"],
+            ["core", "install"],
             () => new HttpClient(handler, disposeHandler: false),
             runner);
         Assert.Equal(ExitCodes.Success, second.ExitCode);
-        Assert.Contains("Installed sing-box 1.14.1 in channel 'stable'", second.Stdout, StringComparison.Ordinal);
-        Assert.Contains("sheath core use --stable", second.Stdout, StringComparison.Ordinal);
+        Assert.Contains("Installed and activated sing-box 1.14.1", second.Stdout, StringComparison.Ordinal);
 
         CoreManifestDto manifest = await store.LoadManifestAsync(ct);
-        Assert.Equal(CoreChannel.Unstable, manifest.ActiveChannel);
-        Assert.Equal("1.15.0-rc.1", manifest.Unstable.CurrentVersion);
-        Assert.Equal("1.14.1", manifest.Stable.CurrentVersion);
+        Assert.Equal("1.14.1", manifest.CurrentVersion);
+        Assert.Equal("1.15.0-rc.1", manifest.PreviousVersion);
     }
 
     [Fact]
@@ -446,169 +400,14 @@ public sealed class CoreCommandTests : IDisposable
 
         Assert.Equal(ExitCodes.GeneralError, result.ExitCode);
         Assert.Contains("1.14.0", result.Stderr, StringComparison.Ordinal);
-        Assert.False(Directory.Exists(_paths.GetChannelVersionDir(CoreChannel.Stable, "1.13.9")));
+        Assert.False(Directory.Exists(_paths.GetCoreVersionDir("1.13.9")));
 
         CoreManifestDto manifest = await new CoreStore(_paths).LoadManifestAsync(ct);
-        Assert.Empty(manifest.Stable.Versions);
+        Assert.Empty(manifest.Versions);
     }
 
     [Fact]
-    public async Task Install_AlreadyCachedAndVerified_SkipsDownloadAndActivates()
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        var store = new CoreStore(_paths);
-        await SeedInstalledVersionAsync(store, CoreChannel.Stable, "1.14.0", "v0", ct);
-        await SeedInstalledVersionAsync(store, CoreChannel.Stable, "1.14.1", "v1", ct);
-        await store.ActivateAsync(CoreChannel.Stable, "1.14.1", ct: ct);
-
-        int httpCalls = 0;
-        var handler = new FakeHttpMessageHandler(_ =>
-        {
-            httpCalls++;
-            return new HttpResponseMessage(HttpStatusCode.InternalServerError);
-        });
-
-        CommandResult result = await InvokeAsync(
-            ["core", "install", "v1.14.0"],
-            () => new HttpClient(handler, disposeHandler: false));
-
-        Assert.Equal(ExitCodes.Success, result.ExitCode);
-        Assert.Equal(0, httpCalls);
-        CoreManifestDto manifest = await store.LoadManifestAsync(ct);
-        Assert.Equal("1.14.0", manifest.Stable.CurrentVersion);
-        Assert.Equal("1.14.1", manifest.Stable.PreviousVersion);
-    }
-
-    [Fact]
-    public async Task Upgrade_AlreadyLatest_SkipsDownload_AndNewVersionSupportsDeferAndApply()
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        var store = new CoreStore(_paths);
-        await SeedInstalledVersionAsync(store, CoreChannel.Stable, "1.14.2", "v2", ct);
-        await store.ActivateAsync(CoreChannel.Stable, "1.14.2", ct: ct);
-
-        byte[] v3Bytes = "sing-box-1.14.3"u8.ToArray();
-        (string v3Asset, byte[] v3Archive, string v3Sha) =
-            await CreatePlatformArchiveAsync("1.14.3", v3Bytes, ct);
-        string v3Url = $"https://github.com/SagerNet/sing-box/releases/download/v1.14.3/{v3Asset}";
-
-        string latestTag = "v1.14.2";
-        int archiveDownloads = 0;
-        var handler = new FakeHttpMessageHandler(req =>
-        {
-            string url = req.RequestUri!.ToString();
-            if (url == "https://api.github.com/repos/SagerNet/sing-box/releases/latest")
-            {
-                return latestTag == "v1.14.2"
-                    ? JsonResponse(CreateReleaseJson("v1.14.2", prerelease: false, v3Asset.Replace("1.14.3", "1.14.2"),
-                        "https://github.com/x", v3Sha, 10))
-                    : JsonResponse(CreateReleaseJson("v1.14.3", prerelease: false, v3Asset, v3Url, v3Sha,
-                        v3Archive.Length));
-            }
-
-            if (url == v3Url)
-            {
-                archiveDownloads++;
-                return BinaryResponse(v3Archive);
-            }
-
-            return new HttpResponseMessage(HttpStatusCode.NotFound);
-        });
-
-        var runner = new FakeProcessRunner((_, _) => new ProcessResult(
-            0,
-            "sing-box version 1.14.3\nTags: with_gvisor\n",
-            string.Empty));
-
-        // 1. Already up to date
-        CommandResult upToDate = await InvokeAsync(
-            ["core", "upgrade"],
-            () => new HttpClient(handler, disposeHandler: false),
-            runner);
-        Assert.Equal(ExitCodes.Success, upToDate.ExitCode);
-        Assert.Equal(0, archiveDownloads);
-        Assert.Contains("already up to date", upToDate.Stdout, StringComparison.Ordinal);
-
-        // 2. New version with --defer stages pending without switching current
-        latestTag = "v1.14.3";
-        CommandResult deferred = await InvokeAsync(
-            ["core", "upgrade", "--defer"],
-            () => new HttpClient(handler, disposeHandler: false),
-            runner);
-        Assert.Equal(ExitCodes.Success, deferred.ExitCode);
-        Assert.Equal(1, archiveDownloads);
-
-        CoreManifestDto afterDefer = await store.LoadManifestAsync(ct);
-        Assert.Equal("1.14.2", afterDefer.Stable.CurrentVersion);
-        Assert.Equal("1.14.3", afterDefer.Stable.PendingVersion);
-
-        // 3. Running upgrade --apply reuses verified staged archive and activates it
-        await new SettingsStore(_paths).SetPreferSystemCoreAsync(true, ct: ct);
-        CommandResult applied = await InvokeAsync(
-            ["core", "upgrade", "--apply"],
-            () => new HttpClient(handler, disposeHandler: false),
-            runner);
-        Assert.Equal(ExitCodes.Success, applied.ExitCode);
-        Assert.Equal(1, archiveDownloads);
-        Assert.Contains("prefer_system_core", applied.Stderr, StringComparison.Ordinal);
-
-        CoreManifestDto afterApply = await store.LoadManifestAsync(ct);
-        Assert.Equal("1.14.3", afterApply.Stable.CurrentVersion);
-        Assert.Null(afterApply.Stable.PendingVersion);
-    }
-
-    [Fact]
-    public async Task Verify_ReportsMetadataAndDetectsTamperingOrUnsupportedVersion()
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        var store = new CoreStore(_paths);
-        string binaryPath = await SeedInstalledVersionAsync(store, CoreChannel.Stable, "1.14.0", "valid-core", ct);
-        await store.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
-
-        string reportedVersion = "1.14.0";
-        var runner = new FakeProcessRunner((_, _) => new ProcessResult(
-            0,
-            $"sing-box version {reportedVersion}\nTags: with_gvisor,with_clash_api\n",
-            string.Empty));
-
-        // 1. Valid active core
-        CommandResult okResult = await InvokeAsync(["core", "verify"], processRunner: runner);
-        Assert.Equal(ExitCodes.Success, okResult.ExitCode);
-        Assert.Contains("1.14.0", okResult.Stdout, StringComparison.Ordinal);
-        Assert.Contains("with_gvisor, with_clash_api", okResult.Stdout, StringComparison.Ordinal);
-        Assert.Contains(await CoreInspector.ComputeSha256Async(binaryPath, ct), okResult.Stdout,
-            StringComparison.Ordinal);
-
-        // 2. Binary reports < 1.14
-        reportedVersion = "1.13.8";
-        CommandResult unsupportedResult = await InvokeAsync(["core", "verify"], processRunner: runner);
-        Assert.Equal(ExitCodes.GeneralError, unsupportedResult.ExitCode);
-        Assert.Contains("1.14.0", unsupportedResult.Stderr, StringComparison.Ordinal);
-
-        // 3. Tampered binary fails SHA-256 integrity check
-        await File.WriteAllTextAsync(binaryPath, "tampered", ct);
-        CommandResult tamperedResult = await InvokeAsync(["core", "verify"], processRunner: runner);
-        Assert.Equal(ExitCodes.GeneralError, tamperedResult.ExitCode);
-        Assert.Contains("SHA-256", tamperedResult.Stderr, StringComparison.OrdinalIgnoreCase);
-    }
-
-    [Fact]
-    public async Task Install_MultiFileArchive_ExtractsAllFilesAndVerifyEnforcesCompanionLibraries()
+    public async Task Install_MultiFileArchive_ExtractsAllFiles()
     {
         if (OperatingSystem.IsWindows())
         {
@@ -619,7 +418,6 @@ public sealed class CoreCommandTests : IDisposable
         byte[] binaryBytes = "sing-box-1.14.9-binary"u8.ToArray();
         byte[] libcronetBytes = "fake-libcronet-so-payload"u8.ToArray();
         byte[] licenseBytes = "GPLv3 License Text"u8.ToArray();
-        string expectedLibSha = Convert.ToHexStringLower(SHA256.HashData(libcronetBytes));
 
         (string assetName, byte[] archiveBytes, string archiveSha) = await CreatePlatformArchiveAsync(
             "1.14.9",
@@ -660,7 +458,7 @@ public sealed class CoreCommandTests : IDisposable
             runner);
         Assert.Equal(ExitCodes.Success, installResult.ExitCode);
 
-        string versionDir = _paths.GetChannelVersionDir(CoreChannel.Stable, "1.14.9");
+        string versionDir = _paths.GetCoreVersionDir("1.14.9");
         string binaryPath = Path.Combine(versionDir, SheathPaths.CoreExecutableName);
         string libPath = Path.Combine(versionDir, "libcronet.so");
         string licensePath = Path.Combine(versionDir, "LICENSE");
@@ -670,180 +468,14 @@ public sealed class CoreCommandTests : IDisposable
         Assert.Equal(licenseBytes, await File.ReadAllBytesAsync(licensePath, ct));
 
         CoreManifestDto manifest = await new CoreStore(_paths).LoadManifestAsync(ct);
-        InstalledCoreEntry entry = manifest.Stable.Versions["1.14.9"];
-        Assert.NotNull(entry.CompanionSha256);
-        Assert.Single(entry.CompanionSha256);
-        Assert.Equal(expectedLibSha, entry.CompanionSha256["libcronet.so"]);
-
-        // 1. Initial verify passes
-        CommandResult verifyOk = await InvokeAsync(["core", "verify"], processRunner: runner);
-        Assert.Equal(ExitCodes.Success, verifyOk.ExitCode);
-
-        // 2. Deleting non-library LICENSE is ignored by verify
-        File.Delete(licensePath);
-        CommandResult verifyWithoutLicense = await InvokeAsync(["core", "verify"], processRunner: runner);
-        Assert.Equal(ExitCodes.Success, verifyWithoutLicense.ExitCode);
-
-        // 3. Tampering libcronet.so is caught by verify
-        await File.WriteAllBytesAsync(libPath, "tampered-libcronet"u8.ToArray(), ct);
-        CommandResult verifyTamperedLib = await InvokeAsync(["core", "verify"], processRunner: runner);
-        Assert.Equal(ExitCodes.GeneralError, verifyTamperedLib.ExitCode);
-        Assert.Contains("libcronet.so", verifyTamperedLib.Stderr, StringComparison.Ordinal);
-        Assert.Contains("SHA-256", verifyTamperedLib.Stderr, StringComparison.OrdinalIgnoreCase);
-
-        // 4. Deleting libcronet.so is caught by verify
-        File.Delete(libPath);
-        CommandResult verifyMissingLib = await InvokeAsync(["core", "verify"], processRunner: runner);
-        Assert.Equal(ExitCodes.GeneralError, verifyMissingLib.ExitCode);
-        Assert.Contains("libcronet.so", verifyMissingLib.Stderr, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task Install_ReinstallInspectFailure_LeavesExistingVersionIntact()
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        byte[] originalBinary = "sing-box-1.14.9-good"u8.ToArray();
-        byte[] originalLib = "good-libcronet"u8.ToArray();
-        byte[] originalLicense = "good-license"u8.ToArray();
-        (string assetName, byte[] goodArchive, string goodSha) = await CreatePlatformArchiveAsync(
-            "1.14.9",
-            originalBinary,
-            ct,
-            new Dictionary<string, byte[]>
-            {
-                ["libcronet.so"] = originalLib,
-                ["LICENSE"] = originalLicense,
-            });
-
-        byte[] badArchive;
-        string badSha;
-        (_, badArchive, badSha) = await CreatePlatformArchiveAsync(
-            "1.14.9",
-            "sing-box-1.14.9-broken"u8.ToArray(),
-            ct,
-            new Dictionary<string, byte[]>
-            {
-                ["libcronet.so"] = "broken-libcronet"u8.ToArray(),
-                ["LICENSE"] = "broken-license"u8.ToArray(),
-            });
-
-        string downloadUrl = $"https://github.com/SagerNet/sing-box/releases/download/v1.14.9/{assetName}";
-        bool serveBroken = false;
-
-        var handler = new FakeHttpMessageHandler(req =>
-        {
-            string url = req.RequestUri!.ToString();
-            if (url == "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v1.14.9")
-            {
-                byte[] activeArchive = serveBroken ? badArchive : goodArchive;
-                string activeSha = serveBroken ? badSha : goodSha;
-                return JsonResponse(CreateReleaseJson("v1.14.9", prerelease: false, assetName, downloadUrl, activeSha,
-                    activeArchive.Length));
-            }
-
-            if (url == downloadUrl)
-            {
-                return BinaryResponse(serveBroken ? badArchive : goodArchive);
-            }
-
-            return new HttpResponseMessage(HttpStatusCode.NotFound);
-        });
-
-        bool failInspect = false;
-        var runner = new FakeProcessRunner((_, _) => failInspect
-            ? new ProcessResult(1, string.Empty, "broken binary")
-            : new ProcessResult(0, "sing-box version 1.14.9\nTags: with_gvisor\n", string.Empty));
-
-        CommandResult initialInstall = await InvokeAsync(
-            ["core", "install", "1.14.9"],
-            () => new HttpClient(handler, disposeHandler: false),
-            runner);
-        Assert.Equal(ExitCodes.Success, initialInstall.ExitCode);
-
-        var store = new CoreStore(_paths);
-        InstalledCoreEntry beforeEntry = (await store.LoadManifestAsync(ct)).Stable.Versions["1.14.9"];
-
-        serveBroken = true;
-        failInspect = true;
-        CommandResult reinstallResult = await InvokeAsync(
-            ["core", "install", "1.14.9", "--reinstall"],
-            () => new HttpClient(handler, disposeHandler: false),
-            runner);
-
-        Assert.Equal(ExitCodes.GeneralError, reinstallResult.ExitCode);
-
-        string versionsDir = _paths.GetChannelVersionsDir(CoreChannel.Stable);
-        Assert.Equal(["1.14.9"], Directory.GetDirectories(versionsDir).Select(Path.GetFileName).ToArray());
-
-        string versionDir = _paths.GetChannelVersionDir(CoreChannel.Stable, "1.14.9");
-        Assert.Equal(originalBinary,
-            await File.ReadAllBytesAsync(Path.Combine(versionDir, SheathPaths.CoreExecutableName), ct));
-        Assert.Equal(originalLib, await File.ReadAllBytesAsync(Path.Combine(versionDir, "libcronet.so"), ct));
-        Assert.Equal(originalLicense, await File.ReadAllBytesAsync(Path.Combine(versionDir, "LICENSE"), ct));
-
-        InstalledCoreEntry afterEntry = (await store.LoadManifestAsync(ct)).Stable.Versions["1.14.9"];
-        Assert.Equal(beforeEntry.Sha256, afterEntry.Sha256);
-        Assert.Equal(beforeEntry.CompanionSha256, afterEntry.CompanionSha256);
-
-        failInspect = false;
-        CommandResult verifyIntact = await InvokeAsync(["core", "verify"], processRunner: runner);
-        Assert.Equal(ExitCodes.Success, verifyIntact.ExitCode);
-    }
-
-    [Fact]
-    public async Task Downgrade_RestoresPreviousAndErrorsWhenMissing()
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        var store = new CoreStore(_paths);
-        await SeedInstalledVersionAsync(store, CoreChannel.Stable, "1.14.0", "v0", ct);
-        await SeedInstalledVersionAsync(store, CoreChannel.Stable, "1.14.1", "v1", ct);
-        await store.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
-
-        // No previous yet -> exit 1
-        CommandResult noPrev = await InvokeAsync(["core", "downgrade"]);
-        Assert.Equal(ExitCodes.GeneralError, noPrev.ExitCode);
-
-        await store.ActivateAsync(CoreChannel.Stable, "1.14.1", ct: ct);
-        CommandResult downgraded = await InvokeAsync(["core", "downgrade"]);
-        Assert.Equal(ExitCodes.Success, downgraded.ExitCode);
-        Assert.Equal("1.14.0", (await store.LoadManifestAsync(ct)).Stable.CurrentVersion);
-    }
-
-    [Fact]
-    public async Task Verify_WhenVersionDirectoryDeletedExternally_ReturnsExitCode1()
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        var store = new CoreStore(_paths);
-        await SeedInstalledVersionAsync(store, CoreChannel.Stable, "1.14.0", "v0", ct);
-        await store.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
-
-        Directory.Delete(_paths.GetChannelVersionDir(CoreChannel.Stable, "1.14.0"), recursive: true);
-
-        CommandResult result = await InvokeAsync(["core", "verify", "1.14.0"]);
-        Assert.Equal(ExitCodes.GeneralError, result.ExitCode);
-        Assert.Contains("ERROR:", result.Stderr, StringComparison.Ordinal);
+        Assert.True(manifest.Versions.ContainsKey("1.14.9"));
     }
 
     [Fact]
     public async Task List_WhenManifestHasUnsupportedSchemaVersion_ReturnsExitCode1()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string manifestPath = _paths.GetCoreManifestPath();
+        string manifestPath = _paths.CoreManifestPath;
         Directory.CreateDirectory(Path.GetDirectoryName(manifestPath)!);
         await File.WriteAllTextAsync(manifestPath, """{"schema_version": 99}""", ct);
 
@@ -882,12 +514,11 @@ public sealed class CoreCommandTests : IDisposable
 
     private async Task<string> SeedInstalledVersionAsync(
         CoreStore store,
-        CoreChannel channel,
         string version,
         string content,
         CancellationToken ct)
     {
-        string binaryPath = _paths.GetChannelVersionBinaryPath(channel, version);
+        string binaryPath = _paths.GetCoreVersionBinaryPath(version);
         Directory.CreateDirectory(Path.GetDirectoryName(binaryPath)!);
         byte[] bytes = Encoding.UTF8.GetBytes(content);
         await File.WriteAllBytesAsync(binaryPath, bytes, ct);
@@ -900,7 +531,7 @@ public sealed class CoreCommandTests : IDisposable
         }
 
         string sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
-        await store.RegisterInstalledAsync(channel, version, sha256, ct: ct);
+        await store.CommitInstallAsync(version, sha256, maxKeep: int.MaxValue, ct: ct);
         return binaryPath;
     }
 

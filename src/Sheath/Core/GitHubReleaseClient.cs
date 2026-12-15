@@ -68,71 +68,64 @@ internal sealed class GitHubReleaseClient(HttpClient httpClient, string? githubT
     }
 
     public async Task<GitHubReleaseDto> GetLatestReleaseAsync(
-        CoreChannel channel,
+        bool includePrerelease = false,
         CancellationToken ct = default)
     {
-        switch (channel)
+        if (!includePrerelease)
         {
-            case CoreChannel.Stable:
+            string url = $"{SingBoxReleaseApiBase}/latest";
+            using var request = CreateApiGetRequest(url);
+            using var response = await SendAsync(
+                request,
+                HttpCompletionOption.ResponseContentRead,
+                "Latest stable release",
+                ct);
+
+            var release = await response.Content.ReadFromJsonAsync(
+                              SheathJsonContext.Default.GitHubReleaseDto,
+                              ct)
+                          ?? throw new InvalidDataException(
+                              "The GitHub Releases API returned an empty JSON payload.");
+
+            if (release.Draft || release.Prerelease)
             {
-                string url = $"{SingBoxReleaseApiBase}/latest";
-                using var request = CreateApiGetRequest(url);
-                using var response = await SendAsync(
-                    request,
-                    HttpCompletionOption.ResponseContentRead,
-                    "Latest stable release",
-                    ct);
-
-                var release = await response.Content.ReadFromJsonAsync(
-                                  SheathJsonContext.Default.GitHubReleaseDto,
-                                  ct)
-                              ?? throw new InvalidDataException(
-                                  "The GitHub Releases API returned an empty JSON payload.");
-
-                if (release.Draft || release.Prerelease)
-                {
-                    throw new InvalidDataException(
-                        $"Latest release '{release.TagName}' is marked as draft or prerelease and cannot be used for the stable channel.");
-                }
-
-                return release;
+                throw new InvalidDataException(
+                    $"Latest release '{release.TagName}' is marked as draft or prerelease and cannot be used as a stable release.");
             }
-            case CoreChannel.Unstable:
-            {
-                const int perPage = 10;
-                const int maxPages = 5;
-                string? nextUrl = $"{SingBoxReleaseApiBase}?per_page={perPage}";
 
-                for (int page = 1; page <= maxPages && nextUrl is not null; page++)
-                {
-                    using var request = CreateApiGetRequest(nextUrl);
-                    using var response = await SendAsync(
-                        request,
-                        HttpCompletionOption.ResponseContentRead,
-                        "GitHub releases list",
-                        ct);
-
-                    var releases = await response.Content.ReadFromJsonAsync(
-                                       SheathJsonContext.Default.GitHubReleaseDtoArray,
-                                       ct)
-                                   ?? throw new InvalidDataException(
-                                       "The GitHub Releases API returned an empty JSON payload.");
-
-                    GitHubReleaseDto? found = releases.FirstOrDefault(static r => !r.Draft && r.Prerelease);
-                    if (found is not null)
-                    {
-                        return found;
-                    }
-
-                    nextUrl = TryGetNextPageUrl(response.Headers);
-                }
-
-                throw new InvalidOperationException(
-                    $"No non-draft prerelease was found within {maxPages} pages of GitHub releases for the unstable channel.");
-            }
-            default:
-                throw new ArgumentOutOfRangeException(nameof(channel), channel, null);
+            return release;
         }
+
+        const int perPage = 10;
+        const int maxPages = 5;
+        string? nextUrl = $"{SingBoxReleaseApiBase}?per_page={perPage}";
+
+        for (int page = 1; page <= maxPages && nextUrl is not null; page++)
+        {
+            using var request = CreateApiGetRequest(nextUrl);
+            using var response = await SendAsync(
+                request,
+                HttpCompletionOption.ResponseContentRead,
+                "GitHub releases list",
+                ct);
+
+            var releases = await response.Content.ReadFromJsonAsync(
+                               SheathJsonContext.Default.GitHubReleaseDtoArray,
+                               ct)
+                           ?? throw new InvalidDataException(
+                               "The GitHub Releases API returned an empty JSON payload.");
+
+            GitHubReleaseDto? found = releases.FirstOrDefault(static r => !r.Draft && r.Prerelease);
+            if (found is not null)
+            {
+                return found;
+            }
+
+            nextUrl = TryGetNextPageUrl(response.Headers);
+        }
+
+        throw new InvalidOperationException(
+            $"No non-draft prerelease was found within {maxPages} pages of GitHub releases.");
     }
 
     public async Task<GitHubReleaseDto> GetReleaseAsync(

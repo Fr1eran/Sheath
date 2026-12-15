@@ -3,14 +3,12 @@ namespace Sheath.Core;
 internal sealed record ResolvedCoreBinary(
     string BinaryPath,
     CoreSource Source,
-    CoreChannel? Channel = null,
     string? Version = null
 );
 
 internal sealed class CoreBinaryResolver(
     SheathPaths paths,
-    CoreLocator? coreLocator = null,
-    string coreId = SheathPaths.DefaultCoreId
+    CoreLocator? coreLocator = null
 )
 {
     public async Task<ResolvedCoreBinary> ResolveAsync(
@@ -19,7 +17,7 @@ internal sealed class CoreBinaryResolver(
     )
     {
         var settings = await new SettingsStore(paths).LoadAsync(ct);
-        var coreStore = new CoreStore(paths, coreId);
+        var coreStore = new CoreStore(paths);
         var manifest = await coreStore.LoadManifestAsync(ct);
         return await ResolveAsync(settings, coreStore, manifest, verifyIntegrity, ct);
     }
@@ -34,31 +32,25 @@ internal sealed class CoreBinaryResolver(
     {
         LocatedCore located =
             (coreLocator ?? new CoreLocator(paths)).Locate(
-                manifest.ActiveChannel,
-                SettingsStore.GetPreferSystemCore(settings, coreId),
-                coreId
+                manifest.CurrentVersion,
+                settings.PreferSystemCore
             ) ?? throw new FileNotFoundException("No active sing-box core was found. Run 'sheath core install' first.");
 
         string? version = null;
-        if (located.Source == CoreSource.Managed && located.Channel is { } managedChannel)
+        if (located.Source == CoreSource.Managed && !string.IsNullOrWhiteSpace(manifest.CurrentVersion))
         {
-            ChannelManifestDto chManifest = manifest.GetChannel(managedChannel);
-            if (!string.IsNullOrWhiteSpace(chManifest.CurrentVersion))
+            if (verifyIntegrity)
             {
-                if (verifyIntegrity)
-                {
-                    await coreStore.EnsureVersionIntegrityAsync(
-                        managedChannel,
-                        chManifest,
-                        chManifest.CurrentVersion,
-                        ct
-                    );
-                }
-
-                version = chManifest.CurrentVersion;
+                await coreStore.EnsureVersionIntegrityAsync(
+                    manifest,
+                    manifest.CurrentVersion,
+                    ct
+                );
             }
+
+            version = manifest.CurrentVersion;
         }
 
-        return new ResolvedCoreBinary(located.BinaryPath, located.Source, located.Channel, version);
+        return new ResolvedCoreBinary(located.BinaryPath, located.Source, version);
     }
 }

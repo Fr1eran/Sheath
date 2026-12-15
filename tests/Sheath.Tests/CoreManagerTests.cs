@@ -40,28 +40,30 @@ public sealed class CoreManagerTests : IDisposable
     [Fact]
     public async Task Install_CachedVersion_ActivatesWithoutNetworkAndReportsAlreadyCached()
     {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         CancellationToken ct = TestContext.Current.CancellationToken;
-        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.0", ct);
-        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.1", ct);
-        await _coreStore.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
+        await InstallDummyVersionAsync("1.14.0", ct);
+        await InstallDummyVersionAsync("1.14.1", ct);
+        await _coreStore.ActivateAsync("1.14.0", ct);
 
         CoreManager manager = CreateManager(new FakeProcessRunner(new ProcessResult(0, string.Empty, string.Empty)));
+        int httpCalls = 0;
+        using var handler = new FakeHttpMessageHandler(_ =>
+        {
+            httpCalls++;
+            return new HttpResponseMessage(HttpStatusCode.InternalServerError);
+        });
+        using var httpClient = new HttpClient(handler);
+        var releaseClient = new GitHubReleaseClient(httpClient);
 
-        CoreInstallResult? result = await manager.TryActivateCachedInstallAsync("v1.14.1", ct: ct);
+        CoreInstallResult result = await manager.InstallAsync(releaseClient, "v1.14.1", ct: ct);
 
-        Assert.NotNull(result);
+        Assert.Equal(0, httpCalls);
         Assert.True(result.AlreadyCached);
-        Assert.Equal(CoreChannel.Stable, result.Channel);
         Assert.Equal("1.14.1", result.Version);
 
         CoreManifestDto manifest = await _coreStore.LoadManifestAsync(ct);
-        Assert.Equal("1.14.1", manifest.Stable.CurrentVersion);
-        Assert.Equal("1.14.0", manifest.Stable.PreviousVersion);
+        Assert.Equal("1.14.1", manifest.CurrentVersion);
+        Assert.Equal("1.14.0", manifest.PreviousVersion);
     }
 
     [Fact]
@@ -113,180 +115,62 @@ public sealed class CoreManagerTests : IDisposable
         ));
         CoreManager manager = CreateManager(runner);
 
-        Assert.Null(await manager.TryActivateCachedInstallAsync(null, ct: ct));
-
-        CoreInstallPlan plan = await manager.ResolveInstallReleaseAsync(
-            releaseClient,
-            rawVersion: null,
-            ct: ct
-        );
-        Assert.Equal(CoreChannel.Stable, plan.TargetChannel);
-        Assert.True(plan.IsFreshEnvironment);
-        Assert.False(plan.AlreadyCached);
-
         var reported = new List<DownloadProgress>();
         var progress = new SyncProgress<DownloadProgress>(reported.Add);
 
-        CoreInstallResult result = await manager.ExecuteInstallAsync(releaseClient, plan, progress, ct);
+        CoreInstallResult result = await manager.InstallAsync(
+            releaseClient,
+            progress: progress,
+            ct: ct
+        );
 
         Assert.Equal("1.14.9", result.Version);
         Assert.False(result.AlreadyCached);
         Assert.NotEmpty(reported);
 
         CoreManifestDto manifest = await _coreStore.LoadManifestAsync(ct);
-        Assert.Equal("1.14.9", manifest.Stable.CurrentVersion);
-        Assert.Equal(CoreChannel.Stable, manifest.ActiveChannel);
-    }
-
-    [Fact]
-    public async Task Upgrade_PrepareDownloadApply_SupportsDeferApplyAndUpToDate()
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.0", ct);
-        await _coreStore.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
-
-        byte[] binBytes = "sing-box-1.14.2"u8.ToArray();
-        (string assetName, byte[] archiveBytes, string archiveSha) =
-            await CreateArchiveAsync("1.14.2", binBytes, ct);
-        string downloadUrl = $"https://github.com/SagerNet/sing-box/releases/download/v1.14.2/{assetName}";
-
-        using var handler = new FakeHttpMessageHandler(req =>
-        {
-            string url = req.RequestUri!.AbsoluteUri;
-            if (url.EndsWith("/releases/latest", StringComparison.Ordinal))
-            {
-                return JsonResponse(CreateReleaseJson(
-                    "v1.14.2",
-                    prerelease: false,
-                    assetName,
-                    downloadUrl,
-                    archiveSha,
-                    archiveBytes.Length
-                ));
-            }
-
-            if (url == downloadUrl)
-            {
-                return new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new ByteArrayContent(archiveBytes),
-                };
-            }
-
-            return new HttpResponseMessage(HttpStatusCode.NotFound);
-        });
-        using var httpClient = new HttpClient(handler);
-        var releaseClient = new GitHubReleaseClient(httpClient);
-
-        var runner = new FakeProcessRunner((_, _) => new ProcessResult(
-            0,
-            "sing-box version 1.14.2\n",
-            string.Empty
-        ));
-        CoreManager manager = CreateManager(runner);
-
-        CoreUpgradePlan plan = await manager.PrepareUpgradeAsync(releaseClient, ct: ct);
-        Assert.False(plan.IsUpToDate);
-        Assert.False(plan.AlreadyCached);
-        Assert.Equal("1.14.2", plan.Asset.Version);
-
-        CoreDownloadedUpgrade downloaded = await manager.DownloadUpgradeAsync(releaseClient, plan, ct: ct);
-
-        // Defer: stages pending without switching CurrentVersion
-        CoreUpgradeResult deferred = await manager.ApplyUpgradeAsync(
-            plan,
-            CoreUpgradeApplyMode.Defer,
-            downloaded,
-            ct
-        );
-        Assert.Equal(CoreUpgradeApplyMode.Defer, deferred.ApplyMode);
-
-        CoreManifestDto afterDefer = await _coreStore.LoadManifestAsync(ct);
-        Assert.Equal("1.14.0", afterDefer.Stable.CurrentVersion);
-        Assert.Equal("1.14.2", afterDefer.Stable.PendingVersion);
-
-        // Prepare again: now cached, Apply activates immediately
-        CoreUpgradePlan cachedPlan = await manager.PrepareUpgradeAsync(releaseClient, ct: ct);
-        Assert.True(cachedPlan.AlreadyCached);
-
-        CoreUpgradeResult applied = await manager.ApplyUpgradeAsync(
-            cachedPlan,
-            CoreUpgradeApplyMode.Apply,
-            ct: ct
-        );
-        Assert.Equal(CoreUpgradeApplyMode.Apply, applied.ApplyMode);
-
-        CoreManifestDto afterApply = await _coreStore.LoadManifestAsync(ct);
-        Assert.Equal("1.14.2", afterApply.Stable.CurrentVersion);
-        Assert.Null(afterApply.Stable.PendingVersion);
-
-        // Prepare again: now up to date
-        CoreUpgradePlan upToDate = await manager.PrepareUpgradeAsync(releaseClient, ct: ct);
-        Assert.True(upToDate.IsUpToDate);
-        Assert.Equal("1.14.2", upToDate.CurrentVersion);
+        Assert.Equal("1.14.9", manifest.CurrentVersion);
     }
 
     [Fact]
     public async Task List_ReturnsSortedEntriesWithFlagsAndExternalCore()
     {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         CancellationToken ct = TestContext.Current.CancellationToken;
-        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.0", ct);
-        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.2", ct);
-        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.3", ct);
-        await InstallDummyVersionAsync(CoreChannel.Unstable, "1.15.0-rc.1", ct);
+        await InstallDummyVersionAsync("1.14.0", ct);
+        await InstallDummyVersionAsync("1.14.2", ct);
+        await InstallDummyVersionAsync("1.15.0-rc.1", ct);
 
-        await _coreStore.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
-        await _coreStore.ActivateAsync(CoreChannel.Stable, "1.14.2", ct: ct);
-        await _coreStore.StagePendingAsync(CoreChannel.Stable, "1.14.3", ct);
+        await _coreStore.ActivateAsync("1.14.0", ct);
+        await _coreStore.ActivateAsync("1.14.2", ct);
 
         CoreManager manager = CreateManager(
             new FakeProcessRunner(new ProcessResult(0, string.Empty, string.Empty)),
             new CoreLocator(_paths, pathOverride: string.Empty, defaultCandidatesOverride: [])
         );
 
-        CoreListResult list = await manager.ListAsync(ct: ct);
+        CoreListResult list = await manager.ListAsync(ct);
 
-        Assert.Equal(CoreChannel.Stable, list.ActiveChannel);
         Assert.False(list.PreferSystemCore);
         Assert.Null(list.ExternalCore);
-        Assert.Equal(4, list.Entries.Count);
+        Assert.Equal(3, list.Entries.Count);
 
-        // Stable entries sorted descending: 1.14.3 (pending), 1.14.2 (active+current), 1.14.0 (previous)
-        Assert.Equal("1.14.3", list.Entries[0].Version);
-        Assert.True(list.Entries[0].IsPending);
+        // Sorted descending: 1.15.0-rc.1, 1.14.2 (current), 1.14.0 (previous)
+        Assert.Equal("1.15.0-rc.1", list.Entries[0].Version);
         Assert.Equal("1.14.2", list.Entries[1].Version);
-        Assert.True(list.Entries[1].IsActive);
         Assert.True(list.Entries[1].IsCurrent);
         Assert.Equal("1.14.0", list.Entries[2].Version);
         Assert.True(list.Entries[2].IsPrevious);
-        Assert.Equal("1.15.0-rc.1", list.Entries[3].Version);
     }
 
     [Fact]
-    public async Task Use_SupportsVersionChannelPreviousSystemAndCandidates()
+    public async Task Use_SupportsVersionPreviousSystemAndRejectsInvalidSelectors()
     {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         CancellationToken ct = TestContext.Current.CancellationToken;
-        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.0", ct);
-        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.1", ct);
-        await InstallDummyVersionAsync(CoreChannel.Unstable, "1.15.0-rc.1", ct);
-        await _coreStore.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
-        await _coreStore.ActivateAsync(CoreChannel.Stable, "1.14.1", ct: ct);
-        await _coreStore.ActivateAsync(CoreChannel.Unstable, "1.15.0-rc.1", switchActiveChannel: false, ct: ct);
+        await InstallDummyVersionAsync("1.14.0", ct);
+        await InstallDummyVersionAsync("1.14.1", ct);
+        await InstallDummyVersionAsync("1.15.0-rc.1", ct);
+        await _coreStore.ActivateAsync("1.14.0", ct);
+        await _coreStore.ActivateAsync("1.14.1", ct);
 
         CoreManager manager = CreateManager(
             new FakeProcessRunner(new ProcessResult(0, string.Empty, string.Empty)),
@@ -294,219 +178,56 @@ public sealed class CoreManagerTests : IDisposable
         );
 
         // --system
-        CoreUseSystemResult sysResult = await manager.UseSystemCoreAsync(ct);
+        CoreUseResult sysResult = await manager.UseAsync(system: true, ct: ct);
+        Assert.True(sysResult.PreferSystemCore);
         Assert.Null(sysResult.ExternalCore);
-        Assert.True(SettingsStore.GetPreferSystemCore(await _settingsStore.LoadAsync(ct)));
+        Assert.True((await _settingsStore.LoadAsync(ct)).PreferSystemCore);
 
-        // --unstable (clears prefer_system_core and switches active channel)
-        CoreUseResult channelResult = await manager.UseChannelAsync(CoreChannel.Unstable, ct);
-        Assert.Equal(CoreChannel.Unstable, channelResult.Channel);
-        Assert.Equal("1.15.0-rc.1", channelResult.Version);
-        Assert.False(SettingsStore.GetPreferSystemCore(await _settingsStore.LoadAsync(ct)));
-
-        // <version>
-        CoreUseResult versionResult = await manager.UseVersionAsync("v1.14.1", ct);
-        Assert.Equal(CoreChannel.Stable, versionResult.Channel);
+        // <version> (clears prefer_system_core)
+        CoreUseResult versionResult = await manager.UseAsync(rawVersion: "v1.14.1", ct: ct);
         Assert.Equal("1.14.1", versionResult.Version);
+        Assert.False(versionResult.PreferSystemCore);
+        Assert.False((await _settingsStore.LoadAsync(ct)).PreferSystemCore);
 
         // --previous
-        CoreUseResult prevResult = await manager.UsePreviousAsync(ct);
-        Assert.Equal(CoreChannel.Stable, prevResult.Channel);
+        CoreUseResult prevResult = await manager.UseAsync(previous: true, ct: ct);
         Assert.Equal("1.14.0", prevResult.Version);
+        Assert.False(prevResult.PreferSystemCore);
 
-        // Candidates query + UseChoiceAsync
-        IReadOnlyList<CoreVersionChoice> choices = await manager.GetUseCandidatesAsync(ct);
-        Assert.Equal(3, choices.Count);
-        CoreUseResult choiceResult = await manager.UseChoiceAsync(choices[^1], ct);
-        Assert.Equal(CoreChannel.Unstable, choiceResult.Channel);
-        Assert.Equal("1.15.0-rc.1", choiceResult.Version);
+        // Invalid selector combinations
+        await Assert.ThrowsAsync<ArgumentException>(() => manager.UseAsync(ct: ct));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            manager.UseAsync(rawVersion: "1.14.0", previous: true, ct: ct));
     }
 
     [Fact]
-    public async Task Verify_ResolvesActiveOrExplicitAndChecksMinimumVersion()
+    public async Task Cleanup_DryRunAndExecute_RemovesOldAndPreviousWhileKeepingCurrent()
     {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         CancellationToken ct = TestContext.Current.CancellationToken;
-        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.9", ct);
-        await _coreStore.ActivateAsync(CoreChannel.Stable, "1.14.9", ct: ct);
-
-        var runner = new FakeProcessRunner((_, _) => new ProcessResult(
-            0,
-            "sing-box version 1.14.9\n\nTags: with_gvisor\n",
-            string.Empty
-        ));
-        CoreManager manager = CreateManager(runner);
-
-        CoreVerifyResult result = await manager.VerifyAsync(ct: ct);
-        Assert.Equal(CoreSource.Managed, result.Source);
-        Assert.Equal(CoreChannel.Stable, result.Channel);
-        Assert.True(result.IsSupported);
-        Assert.Equal("1.14.9", result.Metadata.Version.Raw);
-        Assert.Contains("with_gvisor", result.Metadata.Tags);
-
-        // Unsupported (< 1.14)
-        var oldRunner = new FakeProcessRunner((_, _) => new ProcessResult(
-            0,
-            "sing-box version 1.13.9\n",
-            string.Empty
-        ));
-        CoreVerifyResult unsupported = await CreateManager(oldRunner).VerifyAsync("1.14.9", ct: ct);
-        Assert.False(unsupported.IsSupported);
-    }
-
-    [Fact]
-    public async Task Downgrade_And_Cleanup_PreviewAndExecute()
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.0", ct);
-        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.1", ct);
-        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.2", ct);
-        await _coreStore.ActivateAsync(CoreChannel.Stable, "1.14.1", ct: ct);
-        await _coreStore.ActivateAsync(CoreChannel.Stable, "1.14.2", ct: ct);
+        await InstallDummyVersionAsync("1.14.0", ct);
+        await InstallDummyVersionAsync("1.14.1", ct);
+        await InstallDummyVersionAsync("1.14.2", ct);
+        await _coreStore.ActivateAsync("1.14.1", ct);
+        await _coreStore.ActivateAsync("1.14.2", ct);
 
         CoreManager manager = CreateManager(new FakeProcessRunner(new ProcessResult(0, string.Empty, string.Empty)));
 
-        CoreDowngradeResult downgraded = await manager.DowngradeAsync(CoreChannel.Stable, ct);
-        Assert.Equal(CoreChannel.Stable, downgraded.Channel);
-        Assert.Equal("1.14.1", downgraded.RestoredVersion);
+        CoreCleanupResult preview = await manager.CleanupAsync(dryRun: true, ct);
+        Assert.True(preview.DryRun);
+        Assert.Equal(2, preview.PlannedVersions.Count);
+        Assert.Contains("1.14.0", preview.PlannedVersions);
+        Assert.Contains("1.14.1", preview.PlannedVersions);
 
-        CoreCleanupPlan preview = await manager.PreviewCleanupAsync(CoreChannel.Stable, ct);
-        Assert.Equal(2, preview.Candidates.Count);
-        Assert.Contains("1.14.0", preview.Candidates);
-        Assert.Contains("1.14.2", preview.Candidates);
-
-        CoreCleanupResult cleanup = await manager.ExecuteCleanupAsync(preview, ct);
-        Assert.Equal(2, cleanup.PlannedCount);
+        CoreCleanupResult cleanup = await manager.CleanupAsync(dryRun: false, ct);
+        Assert.False(cleanup.DryRun);
+        Assert.Equal(2, cleanup.PlannedVersions.Count);
         Assert.Equal(2, cleanup.RemovedVersions.Count);
+        Assert.Empty(cleanup.SkippedVersions);
 
         CoreManifestDto manifest = await _coreStore.LoadManifestAsync(ct);
-        Assert.Single(manifest.Stable.Versions);
-        Assert.Equal("1.14.1", manifest.Stable.CurrentVersion);
-        Assert.Null(manifest.Stable.PreviousVersion);
-    }
-
-    [Fact]
-    public async Task PrepareForExecution_AppliesPendingUpgradeAndVerifiesIntegrity()
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.0", ct);
-        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.1", ct);
-        await _coreStore.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
-        await _coreStore.StagePendingAsync(CoreChannel.Stable, "1.14.1", ct);
-
-        CoreManager manager = CreateManager(new FakeProcessRunner(new ProcessResult(0, string.Empty, string.Empty)));
-        CoreExecutionPreparationResult result = await manager.PrepareForExecutionAsync(ct);
-
-        Assert.Equal("1.14.1", result.AppliedPendingVersion);
-        Assert.Null(result.PendingWarning);
-        Assert.Equal(CoreSource.Managed, result.CoreBinary.Source);
-        Assert.Equal(CoreChannel.Stable, result.CoreBinary.Channel);
-        Assert.Equal("1.14.1", result.CoreBinary.Version);
-        Assert.True(File.Exists(_paths.GetRunLockFilePath()));
-    }
-
-    [Fact]
-    public async Task PrepareForExecution_CorruptPending_ClearsPendingWithWarningAndResolvesCurrent()
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.0", ct);
-        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.1", ct);
-        await _coreStore.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
-        await _coreStore.StagePendingAsync(CoreChannel.Stable, "1.14.1", ct);
-        File.Delete(_paths.GetChannelVersionBinaryPath(CoreChannel.Stable, "1.14.1"));
-
-        CoreManager manager = CreateManager(new FakeProcessRunner(new ProcessResult(0, string.Empty, string.Empty)));
-        CoreExecutionPreparationResult result = await manager.PrepareForExecutionAsync(ct);
-
-        Assert.Null(result.AppliedPendingVersion);
-        Assert.NotNull(result.PendingWarning);
-        Assert.Contains("1.14.1", result.PendingWarning);
-        Assert.Equal("1.14.0", result.CoreBinary.Version);
-
-        CoreManifestDto manifest = await _coreStore.LoadManifestAsync(ct);
-        Assert.Null(manifest.Stable.PendingVersion);
-    }
-
-    [Fact]
-    public async Task PrepareForExecution_PreferSystemCore_SkipsPendingUpgradeAndResolvesSystem()
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.0", ct);
-        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.1", ct);
-        await _coreStore.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
-        await _coreStore.StagePendingAsync(CoreChannel.Stable, "1.14.1", ct);
-        await _settingsStore.SetPreferSystemCoreAsync(true, ct: ct);
-
-        string systemDir = Path.Combine(_tempRoot, "sysbin");
-        Directory.CreateDirectory(systemDir);
-        string systemBin = Path.Combine(systemDir, SheathPaths.CoreExecutableName);
-        await File.WriteAllTextAsync(systemBin, "system-sing-box", ct);
-        File.SetUnixFileMode(
-            systemBin,
-            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
-        );
-
-        var locator = new CoreLocator(_paths, pathOverride: systemDir);
-        CoreManager manager = CreateManager(
-            new FakeProcessRunner(new ProcessResult(0, string.Empty, string.Empty)),
-            locator
-        );
-
-        CoreExecutionPreparationResult result = await manager.PrepareForExecutionAsync(ct);
-
-        Assert.Null(result.AppliedPendingVersion);
-        Assert.Null(result.PendingWarning);
-        Assert.Equal(CoreSource.Path, result.CoreBinary.Source);
-        Assert.Equal(systemBin, result.CoreBinary.BinaryPath);
-
-        CoreManifestDto manifest = await _coreStore.LoadManifestAsync(ct);
-        Assert.Equal("1.14.1", manifest.Stable.PendingVersion);
-    }
-
-    [Fact]
-    public async Task PrepareForExecution_TamperedActiveBinary_ThrowsInvalidDataException()
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        await InstallDummyVersionAsync(CoreChannel.Stable, "1.14.0", ct);
-        await _coreStore.ActivateAsync(CoreChannel.Stable, "1.14.0", ct: ct);
-        await File.WriteAllTextAsync(
-            _paths.GetChannelVersionBinaryPath(CoreChannel.Stable, "1.14.0"),
-            "tampered",
-            ct
-        );
-
-        CoreManager manager = CreateManager(new FakeProcessRunner(new ProcessResult(0, string.Empty, string.Empty)));
-
-        await Assert.ThrowsAsync<InvalidDataException>(() => manager.PrepareForExecutionAsync(ct));
+        Assert.Single(manifest.Versions);
+        Assert.Equal("1.14.2", manifest.CurrentVersion);
+        Assert.Null(manifest.PreviousVersion);
     }
 
     private CoreManager CreateManager(IProcessRunner runner, CoreLocator? locator = null) =>
@@ -515,13 +236,12 @@ public sealed class CoreManagerTests : IDisposable
             _coreStore,
             _settingsStore,
             new CoreInspector(runner),
-            locator,
-            locator is not null ? new CoreBinaryResolver(_paths, locator) : null
+            locator
         );
 
-    private async Task InstallDummyVersionAsync(CoreChannel channel, string version, CancellationToken ct)
+    private async Task InstallDummyVersionAsync(string version, CancellationToken ct)
     {
-        string binaryPath = _paths.GetChannelVersionBinaryPath(channel, version);
+        string binaryPath = _paths.GetCoreVersionBinaryPath(version);
         Directory.CreateDirectory(Path.GetDirectoryName(binaryPath)!);
         byte[] bytes = Encoding.UTF8.GetBytes($"dummy-{version}");
         await File.WriteAllBytesAsync(binaryPath, bytes, ct);
@@ -534,7 +254,7 @@ public sealed class CoreManagerTests : IDisposable
         }
 
         string sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
-        await _coreStore.RegisterInstalledAsync(channel, version, sha256, ct: ct);
+        await _coreStore.CommitInstallAsync(version, sha256, maxKeep: int.MaxValue, ct: ct);
     }
 
     private static async Task<(string AssetName, byte[] ArchiveBytes, string Sha256)> CreateArchiveAsync(

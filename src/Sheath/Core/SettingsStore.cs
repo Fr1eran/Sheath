@@ -26,43 +26,10 @@ internal sealed class SettingsStore(SheathPaths paths)
                 $"Unsupported settings schema version {settings.SchemaVersion}. Expected {SheathJsonContext.SupportedSchemaVersion}.");
         }
 
-        foreach ((string coreId, CoreSettingsDto coreSettings) in settings.Cores)
+        if (settings.MaxKeepVersions < 0)
         {
-            if (coreSettings.MaxKeepVersions < 0)
-            {
-                throw new InvalidDataException(
-                    $"Invalid max_keep_versions {coreSettings.MaxKeepVersions} for core '{coreId}'. Value must be non-negative.");
-            }
-        }
-
-        return settings;
-    }
-
-    public static bool GetPreferSystemCore(
-        SheathSettingsDto settings,
-        string coreId = SheathPaths.DefaultCoreId) =>
-        settings.Cores.TryGetValue(coreId, out CoreSettingsDto? coreSettings)
-        && coreSettings.PreferSystemCore;
-
-    public static int GetMaxKeepVersions(
-        SheathSettingsDto settings,
-        string coreId = SheathPaths.DefaultCoreId) =>
-        settings.Cores.TryGetValue(coreId, out CoreSettingsDto? coreSettings)
-            ? coreSettings.MaxKeepVersions
-            : CoreSettingsDto.DefaultMaxKeepVersions;
-
-    public async Task<SheathSettingsDto> EnsureCoreInitializedAsync(
-        string coreId = SheathPaths.DefaultCoreId,
-        CancellationToken ct = default)
-    {
-        var settings = await LoadAsync(ct);
-        if (settings.Cores.TryAdd(coreId, new CoreSettingsDto()))
-        {
-            await StoreHelper.SaveJsonAsync(
-                paths.SettingsFilePath,
-                settings,
-                SheathJsonContext.Default.SheathSettingsDto,
-                ct: ct);
+            throw new InvalidDataException(
+                $"Invalid max_keep_versions {settings.MaxKeepVersions}. Value must be non-negative.");
         }
 
         return settings;
@@ -70,18 +37,8 @@ internal sealed class SettingsStore(SheathPaths paths)
 
     public Task SetPreferSystemCoreAsync(
         bool preferSystemCore,
-        string coreId = SheathPaths.DefaultCoreId,
         CancellationToken ct = default) =>
-        UpdateAsync(settings =>
-        {
-            if (!settings.Cores.TryGetValue(coreId, out CoreSettingsDto? coreSettings))
-            {
-                coreSettings = new CoreSettingsDto();
-                settings.Cores[coreId] = coreSettings;
-            }
-
-            coreSettings.PreferSystemCore = preferSystemCore;
-        }, ct);
+        UpdateAsync(settings => settings.PreferSystemCore = preferSystemCore, ct);
 
     private async Task UpdateAsync(Action<SheathSettingsDto> mutate, CancellationToken ct)
     {

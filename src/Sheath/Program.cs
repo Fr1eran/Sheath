@@ -73,12 +73,7 @@ internal static class Program
             output.WriteError(ex.Message, ex.Hint);
             return ex.ExitCode;
         }
-        catch (RuntimeAlreadyRunningException ex)
-        {
-            output.WriteError(ex.Message);
-            return ExitCodes.GeneralError;
-        }
-        catch (Exception ex) when (ex is ArgumentException or ConfigDisambiguationRequiredException)
+        catch (ArgumentException ex)
         {
             output.WriteError(ex.Message);
             return ExitCodes.InvalidArguments;
@@ -124,11 +119,7 @@ internal static class Program
         {
             yesOption,
             CoreCommand.Build(runtime, yesOption),
-            ProfileCommands.Build(runtime, yesOption),
             RunCommand.Build(runtime, yesOption),
-            StatusCommand.Build(runtime, yesOption),
-            StopCommand.Build(runtime, yesOption),
-            LogsCommand.Build(runtime),
         };
 
         rootCommand.SetAction(async (_, ct) =>
@@ -137,7 +128,7 @@ internal static class Program
             var mirrorDisplay = string.IsNullOrWhiteSpace(settings.GitHubMirrorUrl)
                 ? "direct (github.com)"
                 : settings.GitHubMirrorUrl;
-            var modeDisplay = SettingsStore.GetPreferSystemCore(settings)
+            var modeDisplay = settings.PreferSystemCore
                 ? "system (PATH)"
                 : "managed";
 

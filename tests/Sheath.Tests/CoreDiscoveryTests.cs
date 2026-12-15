@@ -166,11 +166,10 @@ public sealed class CoreDiscoveryTests : IDisposable
             pathOverride: string.Empty,
             defaultCandidatesOverride: [defaultBin]
         );
-        LocatedCore? fromDefault = locatorNoPath.Locate(CoreChannel.Stable);
+        LocatedCore? fromDefault = locatorNoPath.Locate();
         Assert.NotNull(fromDefault);
         Assert.Equal(CoreSource.SystemDefault, fromDefault.Source);
         Assert.Equal(defaultBin, fromDefault.BinaryPath);
-        Assert.Null(fromDefault.Channel);
 
         // 2. PATH 优先于 default
         var locatorWithPath = new CoreLocator(
@@ -178,60 +177,37 @@ public sealed class CoreDiscoveryTests : IDisposable
             pathOverride: $"\"{pathDir}\"",
             defaultCandidatesOverride: [defaultBin]
         );
-        LocatedCore? fromPath = locatorWithPath.Locate(CoreChannel.Stable);
+        LocatedCore? fromPath = locatorWithPath.Locate();
         Assert.NotNull(fromPath);
         Assert.Equal(CoreSource.Path, fromPath.Source);
         Assert.Equal(pathBin, fromPath.BinaryPath);
-        Assert.Null(fromPath.Channel);
 
-        // 3. 托管活动渠道优先于 PATH
-        string unstableBin = CreateRunnableDummy(
-            paths.GetChannelCurrentBinaryPath(CoreChannel.Unstable)
+        // 3. 托管当前版本优先于 PATH
+        string managedBin = CreateRunnableDummy(
+            paths.GetCoreVersionBinaryPath("1.14.0")
         );
-        LocatedCore? stableFallsBackToPath = locatorWithPath.Locate(CoreChannel.Stable);
-        Assert.NotNull(stableFallsBackToPath);
-        Assert.Equal(CoreSource.Path, stableFallsBackToPath.Source);
-        Assert.Null(stableFallsBackToPath.Channel);
+        LocatedCore? noCurrentFallsBackToPath = locatorWithPath.Locate();
+        Assert.NotNull(noCurrentFallsBackToPath);
+        Assert.Equal(CoreSource.Path, noCurrentFallsBackToPath.Source);
 
-        LocatedCore? fromUnstable = locatorWithPath.Locate(CoreChannel.Unstable);
-        Assert.NotNull(fromUnstable);
-        Assert.Equal(CoreSource.Managed, fromUnstable.Source);
-        Assert.Equal(unstableBin, fromUnstable.BinaryPath);
-        Assert.Equal(CoreChannel.Unstable, fromUnstable.Channel);
-
-        string stableBin = CreateRunnableDummy(
-            paths.GetChannelCurrentBinaryPath(CoreChannel.Stable)
-        );
-        LocatedCore? fromStable = locatorWithPath.Locate(CoreChannel.Stable);
-        Assert.NotNull(fromStable);
-        Assert.Equal(CoreSource.Managed, fromStable.Source);
-        Assert.Equal(stableBin, fromStable.BinaryPath);
-        Assert.Equal(CoreChannel.Stable, fromStable.Channel);
+        LocatedCore? fromManaged = locatorWithPath.Locate("1.14.0");
+        Assert.NotNull(fromManaged);
+        Assert.Equal(CoreSource.Managed, fromManaged.Source);
+        Assert.Equal(managedBin, fromManaged.BinaryPath);
 
         // 4. preferSystemCore=true 与 LocateExternal() 旁路托管目录
         LocatedCore? preferSystem = locatorWithPath.Locate(
-            CoreChannel.Stable,
+            "1.14.0",
             preferSystemCore: true
         );
         Assert.NotNull(preferSystem);
         Assert.Equal(CoreSource.Path, preferSystem.Source);
         Assert.Equal(pathBin, preferSystem.BinaryPath);
-        Assert.Null(preferSystem.Channel);
 
         LocatedCore? externalOnly = locatorWithPath.LocateExternal();
         Assert.NotNull(externalOnly);
         Assert.Equal(CoreSource.Path, externalOnly.Source);
         Assert.Equal(pathBin, externalOnly.BinaryPath);
-        Assert.Null(externalOnly.Channel);
-
-        // 5. coreId 隔离：其他 coreId 的受管二进制不会影响 sing-box
-        string mihomoBin = CreateRunnableDummy(
-            paths.GetChannelCurrentBinaryPath(CoreChannel.Stable, "mihomo")
-        );
-        LocatedCore? fromMihomo = locatorNoPath.Locate(CoreChannel.Stable, coreId: "mihomo");
-        Assert.NotNull(fromMihomo);
-        Assert.Equal(CoreSource.Managed, fromMihomo.Source);
-        Assert.Equal(mihomoBin, fromMihomo.BinaryPath);
     }
 
     private static string ReadFixture(string fileName) =>

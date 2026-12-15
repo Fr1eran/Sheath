@@ -261,39 +261,6 @@ internal sealed class CliOutput
             });
     }
 
-    public async Task<T> PromptSelectAsync<T>(
-        string title,
-        IReadOnlyList<T> choices,
-        string nonInteractiveHint,
-        Func<T, string>? converter = null,
-        CancellationToken ct = default) where T : notnull
-    {
-        if (choices.Count == 0)
-        {
-            throw new ArgumentException("At least one choice is required.", nameof(choices));
-        }
-
-        if (!CanPrompt)
-        {
-            throw new CliCommandException(
-                ExitCodes.InvalidArguments,
-                $"Interactive selection required: {title}",
-                nonInteractiveHint
-            );
-        }
-
-        var prompt = new SelectionPrompt<T>()
-            .Title(Markup.Escape(title))
-            .AddChoices(choices);
-
-        if (converter is not null)
-        {
-            prompt.UseConverter(item => Markup.Escape(converter(item)));
-        }
-
-        return await _outConsole.PromptAsync(prompt, ct);
-    }
-
     public async Task<bool> PromptConfirmAsync(
         string message,
         bool assumeYes,
