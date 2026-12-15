@@ -486,4 +486,50 @@ public sealed class CliInfrastructureTests : IDisposable
         Assert.NotNull(runtime.CreateCoreManager());
         Assert.NotNull(runtime.CreateRunManager());
     }
+
+    [Fact]
+    public async Task Program_InvokeAsync_DoesNotGloballyEnforceSudoGuard()
+    {
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        var output = new CliOutput(stdout, stderr, isInputRedirected: true);
+        var paths = new SheathPaths(
+            dataRoot: Path.Combine(_tempRoot, "data"),
+            configRoot: Path.Combine(_tempRoot, "config"));
+        var runtime = new SheathRuntime(
+            paths,
+            output,
+            processPlatform: new ThrowingSudoProcessPlatform());
+        RootCommand root = Program.BuildRootCommand(runtime, out _);
+
+        int exitCode = await Program.InvokeAsync(
+            root,
+            [],
+            output,
+            new InvocationConfiguration { Output = stdout, Error = stderr },
+            TestContext.Current.CancellationToken,
+            runtime.ProcessPlatform);
+
+        Assert.Equal(ExitCodes.Success, exitCode);
+    }
+
+    private sealed class ThrowingSudoProcessPlatform : IProcessPlatform
+    {
+        public bool IsSudoInvocation() => true;
+
+        public void EnsureNotSudoInvocation() =>
+            throw new UnauthorizedAccessException("sudo not allowed");
+
+        public SheathPaths ResolveCallerPaths(SheathPaths defaultPaths) => defaultPaths;
+
+        public void EnsureStateDirectoryWritable(string stateDir)
+        {
+        }
+
+        public Task<int> RunForegroundAsync(
+            string executablePath,
+            IReadOnlyList<string> arguments,
+            string workingDirectory,
+            CancellationToken ct = default) => Task.FromResult(0);
+    }
 }

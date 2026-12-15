@@ -1,12 +1,8 @@
 using System.CommandLine;
-using System.CommandLine.Help;
 using System.Runtime.CompilerServices;
 using Sheath.Cli;
 using Sheath.Core;
-using Sheath.Orchestration;
 using Sheath.Platform;
-using Sheath.Platform.Linux;
-using Sheath.Platform.Windows;
 
 [assembly: DisableRuntimeMarshalling]
 
@@ -44,9 +40,7 @@ internal static class Program
         IProcessPlatform? processPlatform = null)
     {
         var parseResult = rootCommand.Parse(args);
-        IProcessPlatform effectivePlatform = processPlatform ?? (OperatingSystem.IsWindows()
-            ? new WindowsProcessPlatform()
-            : new LinuxProcessPlatform());
+        _ = processPlatform;
 
         InvocationConfiguration effectiveConfig = invocationConfig is null
             ? new InvocationConfiguration { EnableDefaultExceptionHandler = false }
@@ -60,11 +54,6 @@ internal static class Program
 
         try
         {
-            if (parseResult.Errors.Count == 0 && !IsHelpOrVersionAction(rootCommand, parseResult))
-            {
-                effectivePlatform.EnsureNotSudoInvocation();
-            }
-
             int exitCode = await parseResult.InvokeAsync(effectiveConfig, ct);
             return parseResult.Errors.Count > 0 ? ExitCodes.InvalidArguments : exitCode;
         }
@@ -119,6 +108,7 @@ internal static class Program
         {
             yesOption,
             CoreCommand.Build(runtime, yesOption),
+            ServiceCommand.Build(runtime, yesOption),
             RunCommand.Build(runtime, yesOption),
         };
 
@@ -141,9 +131,4 @@ internal static class Program
 
         return rootCommand;
     }
-
-    private static bool IsHelpOrVersionAction(RootCommand rootCommand, ParseResult parseResult) =>
-        parseResult.Action is HelpAction
-        || rootCommand.Options.OfType<VersionOption>()
-            .Any(v => ReferenceEquals(parseResult.Action, v.Action));
 }

@@ -34,17 +34,6 @@ public sealed class RunManagerTests : IDisposable
     }
 
     [Fact]
-    public async Task RunAsync_WhenSudoInvocation_ThrowsUnauthorizedAccess()
-    {
-        var platform = new FakeProcessPlatform { RejectSudoInvocation = true };
-        RunManager manager = CreateRunManager(platform);
-
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(
-            () => manager.RunAsync(new RunRequest(), TestContext.Current.CancellationToken)
-        );
-    }
-
-    [Fact]
     public async Task RunAsync_WhenStateDirUnwritable_ThrowsUnauthorizedAccess()
     {
         var platform = new FakeProcessPlatform { RejectStateDirWritable = true };
@@ -100,29 +89,98 @@ public sealed class RunManagerTests : IDisposable
             platform.LastArguments
         );
         Assert.Equal(_paths.StateDir, platform.LastWorkingDirectory);
-        Assert.False(platform.LastElevate);
-        Assert.False(platform.LastNonInteractive);
     }
 
     [Fact]
-    public async Task RunAsync_Foreground_Elevate_ForwardsElevateAndNonInteractiveFlags()
+    public async Task RunAsync_WhenSudoInvocation_ResolvesCallerPathsAndIsolatesTempWorkingDir()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         string configFile = await CreateDummyConfigFileAsync(ct);
-        await InstallDummyVersionAsync("1.14.0", ct);
 
-        var platform = new FakeProcessPlatform { ForegroundExitCode = 1 };
+        var callerPaths = new SheathPaths(
+            dataRoot: Path.Combine(_tempRoot, "caller-data"),
+            configRoot: Path.Combine(_tempRoot, "caller-config")
+        );
+        string callerBin = callerPaths.GetCoreVersionBinaryPath("1.14.0");
+        Directory.CreateDirectory(Path.GetDirectoryName(callerBin)!);
+        byte[] content = Encoding.UTF8.GetBytes("caller-sing-box");
+        await File.WriteAllBytesAsync(callerBin, content, ct);
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(
+                callerBin,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+            );
+        }
+        string sha256 = Convert.ToHexStringLower(SHA256.HashData(content));
+        await new CoreStore(callerPaths).CommitInstallAsync("1.14.0", sha256, ct: ct);
+
+        var platform = new FakeProcessPlatform
+        {
+            SudoInvocation = true,
+            CallerPathsOverride = callerPaths,
+            RejectStateDirWritable = true,
+            ForegroundExitCode = 0,
+        };
         RunManager manager = CreateRunManager(platform);
 
         RunResult result = await manager.RunAsync(
-            new RunRequest(ConfigFilePath: configFile, Elevate: true, NonInteractive: true),
+            new RunRequest(ConfigFilePath: configFile),
             ct
         );
 
-        Assert.Equal(1, result.ExitCode);
-        Assert.True(platform.LastElevate);
-        Assert.True(platform.LastNonInteractive);
-        Assert.Equal(1, platform.ForegroundCallCount);
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(callerBin, platform.LastExecutablePath);
+        Assert.NotNull(platform.LastWorkingDirectory);
+        Assert.Contains("sheath-run-", Path.GetFileName(platform.LastWorkingDirectory), StringComparison.Ordinal);
+        Assert.False(Directory.Exists(platform.LastWorkingDirectory));
+        Assert.False(Directory.Exists(callerPaths.StateDir));
+        Assert.False(Directory.Exists(_paths.StateDir));
+    }
+
+    [Fact]
+    public async Task RunAsync_WhenSudoInvocationWithExplicitWorkingDir_UsesExplicitWorkingDirWithoutDeleting()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string configFile = await CreateDummyConfigFileAsync(ct);
+        string explicitDir = Path.Combine(_tempRoot, "explicit-work");
+        Directory.CreateDirectory(explicitDir);
+
+        var callerPaths = new SheathPaths(
+            dataRoot: Path.Combine(_tempRoot, "caller-data"),
+            configRoot: Path.Combine(_tempRoot, "caller-config")
+        );
+        string callerBin = callerPaths.GetCoreVersionBinaryPath("1.14.0");
+        Directory.CreateDirectory(Path.GetDirectoryName(callerBin)!);
+        byte[] content = Encoding.UTF8.GetBytes("caller-sing-box");
+        await File.WriteAllBytesAsync(callerBin, content, ct);
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(
+                callerBin,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+            );
+        }
+        string sha256 = Convert.ToHexStringLower(SHA256.HashData(content));
+        await new CoreStore(callerPaths).CommitInstallAsync("1.14.0", sha256, ct: ct);
+
+        var platform = new FakeProcessPlatform
+        {
+            SudoInvocation = true,
+            CallerPathsOverride = callerPaths,
+            ForegroundExitCode = 0,
+        };
+        RunManager manager = CreateRunManager(platform);
+
+        RunResult result = await manager.RunAsync(
+            new RunRequest(ConfigFilePath: configFile, WorkingDirectory: explicitDir),
+            ct
+        );
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(explicitDir, result.WorkingDirectory);
+        Assert.Equal(explicitDir, platform.LastWorkingDirectory);
+        Assert.True(Directory.Exists(explicitDir));
     }
 
     [Fact]
@@ -149,7 +207,7 @@ public sealed class RunManagerTests : IDisposable
     }
 
     [Fact]
-    public async Task RunCommand_ElevateFlag_PassesElevateAndNonInteractiveToPlatform()
+    public async Task RunCommand_UnknownElevateFlag_ReturnsExitCode2()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         string configFile = await CreateDummyConfigFileAsync(ct);
@@ -157,16 +215,15 @@ public sealed class RunManagerTests : IDisposable
 
         var platform = new FakeProcessPlatform { ForegroundExitCode = 0 };
 
-        (int exitCode, _, _) = await InvokeRunCliAsync(
+        (int exitCode, _, string stderr) = await InvokeRunCliAsync(
             ["run", "-c", configFile, "--elevate"],
             platform,
             ct
         );
 
-        Assert.Equal(0, exitCode);
-        Assert.Equal(1, platform.ForegroundCallCount);
-        Assert.True(platform.LastElevate);
-        Assert.True(platform.LastNonInteractive);
+        Assert.Equal(ExitCodes.InvalidArguments, exitCode);
+        Assert.Equal(0, platform.ForegroundCallCount);
+        Assert.False(string.IsNullOrWhiteSpace(stderr));
     }
 
     private async Task<(int ExitCode, string Stdout, string Stderr)> InvokeRunCliAsync(
@@ -240,22 +297,27 @@ public sealed class RunManagerTests : IDisposable
 
     private sealed class FakeProcessPlatform : IProcessPlatform
     {
-        public bool RejectSudoInvocation { get; set; }
+        public bool SudoInvocation { get; set; }
+        public SheathPaths? CallerPathsOverride { get; set; }
         public bool RejectStateDirWritable { get; set; }
         public int ForegroundExitCode { get; set; }
         public int ForegroundCallCount { get; private set; }
+        public string? LastExecutablePath { get; private set; }
         public IReadOnlyList<string>? LastArguments { get; private set; }
         public string? LastWorkingDirectory { get; private set; }
-        public bool LastElevate { get; private set; }
-        public bool LastNonInteractive { get; private set; }
+
+        public bool IsSudoInvocation() => SudoInvocation;
 
         public void EnsureNotSudoInvocation()
         {
-            if (RejectSudoInvocation)
+            if (SudoInvocation)
             {
                 throw new UnauthorizedAccessException("sudo sheath is forbidden");
             }
         }
+
+        public SheathPaths ResolveCallerPaths(SheathPaths defaultPaths) =>
+            CallerPathsOverride ?? defaultPaths;
 
         public void EnsureStateDirectoryWritable(string stateDir)
         {
@@ -269,16 +331,13 @@ public sealed class RunManagerTests : IDisposable
             string executablePath,
             IReadOnlyList<string> arguments,
             string workingDirectory,
-            bool elevate,
-            bool nonInteractive = false,
             CancellationToken ct = default
         )
         {
             ForegroundCallCount++;
+            LastExecutablePath = executablePath;
             LastArguments = arguments;
             LastWorkingDirectory = workingDirectory;
-            LastElevate = elevate;
-            LastNonInteractive = nonInteractive;
             return Task.FromResult(ForegroundExitCode);
         }
     }

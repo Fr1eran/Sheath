@@ -119,10 +119,26 @@ internal sealed class CoreStore(SheathPaths paths)
         ];
     }
 
-    public async Task<CorePruneResult> CleanupAsync(CancellationToken ct = default)
+    public Task<CorePruneResult> CleanupAsync(CancellationToken ct = default) =>
+        CleanupAsync(additionalProtectedVersions: null, ct);
+
+    public async Task<CorePruneResult> CleanupAsync(
+        IEnumerable<string>? additionalProtectedVersions,
+        CancellationToken ct = default
+    )
     {
         var manifest = await LoadManifestAsync(ct);
         var protectedVersions = BuildProtectedSet(manifest.CurrentVersion);
+        if (additionalProtectedVersions is not null)
+        {
+            foreach (string version in additionalProtectedVersions)
+            {
+                if (!string.IsNullOrWhiteSpace(version))
+                {
+                    protectedVersions.Add(version);
+                }
+            }
+        }
 
         List<KeyValuePair<string, InstalledCoreEntry>> targets =
         [

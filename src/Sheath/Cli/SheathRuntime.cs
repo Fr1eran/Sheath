@@ -16,7 +16,8 @@ internal sealed class SheathRuntime
         Func<string?>? tokenResolver = null,
         CoreLocator? coreLocator = null,
         Func<Stream>? rawOutputStreamFactory = null,
-        IProcessPlatform? processPlatform = null)
+        IProcessPlatform? processPlatform = null,
+        IServicePlatform? servicePlatform = null)
     {
         Paths = paths ?? new SheathPaths();
         Output = output ?? new CliOutput();
@@ -28,9 +29,13 @@ internal sealed class SheathRuntime
         ProcessPlatform = processPlatform ?? (OperatingSystem.IsWindows()
             ? new WindowsProcessPlatform()
             : new LinuxProcessPlatform());
+        ServicePlatform = servicePlatform ?? (OperatingSystem.IsWindows()
+            ? new WindowsServicePlatform()
+            : new LinuxServicePlatform(Paths, ProcessRunner, ProcessPlatform));
 
         SettingsStore = new SettingsStore(Paths);
         CoreStore = new CoreStore(Paths);
+        ServiceManifestStore = new ServiceManifestStore(Paths);
     }
 
     public SheathPaths Paths { get; }
@@ -49,9 +54,13 @@ internal sealed class SheathRuntime
 
     public IProcessPlatform ProcessPlatform { get; }
 
+    public IServicePlatform ServicePlatform { get; }
+
     public SettingsStore SettingsStore { get; }
 
     public CoreStore CoreStore { get; }
+
+    public ServiceManifestStore ServiceManifestStore { get; }
 
     public CoreManager CreateCoreManager() =>
         new(
@@ -59,11 +68,21 @@ internal sealed class SheathRuntime
             CoreStore,
             SettingsStore,
             new CoreInspector(ProcessRunner),
-            CoreLocator);
+            CoreLocator,
+            ServiceManifestStore);
 
     public RunManager CreateRunManager() =>
         new(
             Paths,
             CreateCoreManager(),
             ProcessPlatform);
+
+    public ServiceManager CreateServiceManager() =>
+        new(
+            Paths,
+            ProcessPlatform,
+            ServicePlatform,
+            ServiceManifestStore,
+            new SingBoxConfigChecker(ProcessRunner),
+            CoreLocator);
 }

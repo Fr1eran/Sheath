@@ -21,17 +21,12 @@ internal static class RunCommand
         {
             Description = "Working directory for sing-box"
         };
-        var elevateOption = new Option<bool>("--elevate")
-        {
-            Description = "Run sing-box with elevated privileges (sudo)"
-        };
 
         var command = new Command("run", "Run sing-box in the foreground using a hand-written config")
         {
             configFileOption,
             configDirOption,
             workingDirOption,
-            elevateOption,
         };
 
         command.SetAction(async (parseResult, ct) =>
@@ -39,15 +34,12 @@ internal static class RunCommand
             string? configFile = CliParsing.GetOptionalNonEmptyOption(parseResult, configFileOption);
             string? configDir = CliParsing.GetOptionalNonEmptyOption(parseResult, configDirOption);
             string? workingDir = CliParsing.GetOptionalNonEmptyOption(parseResult, workingDirOption);
-            bool elevate = parseResult.GetValue(elevateOption);
 
             RunManager manager = runtime.CreateRunManager();
             RunRequest request = new(
                 ConfigFilePath: configFile,
                 ConfigDirectoryPath: configDir,
-                WorkingDirectory: workingDir,
-                Elevate: elevate,
-                NonInteractive: !runtime.Output.CanPrompt);
+                WorkingDirectory: workingDir);
 
             RunResult result = await manager.RunAsync(request, ct);
             return result.ExitCode;

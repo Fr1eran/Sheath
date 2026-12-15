@@ -33,6 +33,26 @@ internal sealed class CoreManifestDto
         = new(StringComparer.OrdinalIgnoreCase);
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter<ServiceScope>))]
+internal enum ServiceScope
+{
+    System,
+    User,
+}
+
+internal sealed class ServiceManifestDto
+{
+    public int SchemaVersion { get; set; } = SheathJsonContext.SupportedSchemaVersion;
+    public ServiceScope Scope { get; set; }
+    public string? CoreVersion { get; set; }
+    public required string CoreSha256 { get; set; }
+    public required string CoreBinaryPath { get; set; }
+    public required string ConfigPath { get; set; }
+    public bool IsConfigDirectory { get; set; }
+    public required string WorkingDirectory { get; set; }
+    public DateTimeOffset InstalledAtUtc { get; set; }
+}
+
 internal sealed record GitHubAssetDto(
     string Name,
     string BrowserDownloadUrl,
@@ -58,6 +78,7 @@ internal sealed record GitHubReleaseDto(
 )]
 [JsonSerializable(typeof(SheathSettingsDto))]
 [JsonSerializable(typeof(CoreManifestDto))]
+[JsonSerializable(typeof(ServiceManifestDto))]
 [JsonSerializable(typeof(GitHubReleaseDto))]
 [JsonSerializable(typeof(GitHubReleaseDto[]))]
 internal sealed partial class SheathJsonContext : JsonSerializerContext

@@ -21,7 +21,7 @@
 | 里程碑   | 能力触点                                                                  | 实现机制                                                       | 边界与说明                                                                                                                                                                                                       |
 |:---------|:--------------------------------------------------------------------------|:---------------------------------------------------------------|:-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | **M1**   | Linux `+x` 权限、扁平版本库与配置预检                                     | **纯 .NET BCL**                                                | `File.SetUnixFileMode`（`UnixFileMode`）、`HttpClient`、`ProcessRunner`；无 `current` 目录符号链接（由 `manifest.json` 解析 `current_version`）；`SingBoxConfigChecker` 调内核 `sing-box check`                 |
-| **M2**   | 纯前台运行与被动提权（`run`）                                             | **纯 .NET BCL**                                                | 前台使用 `PosixSignalRegistration.Create`（Windows 预留 `Console.CancelKeyPress`）透传信号与子进程退出码；M2 严禁 `sudo sheath`（检测到 `SUDO_UID` 返回退出码 `4`，纯 `root` 放行），仅对 `sing-box` 子进程调用 `sudo` |
+| **M2**   | 纯前台运行（`run`）                                                       | **纯 .NET BCL**                                                | 前台使用 `PosixSignalRegistration.Create`（Windows 预留 `Console.CancelKeyPress`）透传信号与子进程退出码；允许 `sudo sheath run`（通过 `XDG_*` / `getent passwd` / `/etc/passwd` 只读定位调用者内核，未传 `-D` 时自动隔离至 `/tmp/sheath-run-*` 临时目录并在退出时清理） |
 | **M3**   | Linux 权限与 UID 检测                                                     | **BCL 优先**，按需 `[LibraryImport("libc")]`                   | 首选 `Environment.IsPrivilegedProcess`（`geteuid() == 0`）；仅在 `SUDO_UID`/CLI 探测不足时补充手写 `[LibraryImport("libc")]`                                                                                     |
 | **M3**   | `systemd` / `sysusers` / SELinux / `journalctl`                           | **`ProcessRunner` + BCL 文件 API**                             | 调用 `systemctl`、`systemd-sysusers`、`loginctl`、`journalctl`、`getenforce`/`restorecon`；不生成 Polkit `.rules`（`--scope system` 统一要求 `sudo`），不直接 P/Invoke `libsystemd.so` / `libselinux.so`           |
 | **M4**   | Linux GitHub Releases 自动化交付                                          | **GitHub Actions + Shell 脚本**                                | 双架构（`linux-x64` / `linux-arm64`）NativeAOT `.tar.gz` + `.sha256` + Attestation + 用户目录 `install.sh`                                                                                                       |
@@ -112,7 +112,7 @@ sheath
 │   ├── status [--scope system|user] [--verbose]
 │   └── logs [--scope system|user] [-f] [-n <lines>]
 │
-└── run (-c <file> | -C <dir>) [-D <dir>] [--elevate]
+└── run (-c <file> | -C <dir>) [-D <dir>]
 ```
 
 | 命令与语法                                                                                              |        里程碑         | 核心职责与关键行为约束                                                                                                                                                              | 主要退出码                        |
@@ -121,7 +121,7 @@ sheath
 | `sheath core list`                                                                                      |          M1           | 以 `Table` 展示已安装版本、`Current`/`Previous` 标记与系统内核回退状态                                                                                                            | `0`                               |
 | `sheath core use <version \| --previous \| --system>`                                                   |          M1           | 切换活动版本、回切上一版本或切换系统 `PATH` 内核偏好（`prefer_system_core`）；缺参直接报错退出 `2`                                                                                  | `0`, `1`, `2`                     |
 | `sheath core cleanup [--dry-run]`                                                                       |          M1           | 清理除 `Current` 外的全部历史版本（含 `Previous`）；遇占用目录跳过告警；需确认或 `-y`                                                                                               | `0`, `1`, `2`                     |
-| `sheath run (-c <file>\|-C <dir>) [-D <dir>] [--elevate]`                                               |          M2           | 纯前台运行 `sing-box run`（透传信号、stdio 与退出码）；传入 `--elevate` 时直接以平台提权机制启动 `sing-box`                                                                      | `1..4`（启动前）；前台透传子进程退出码 |
+| `sheath run (-c <file>\|-C <dir>) [-D <dir>]`                                                           |          M2           | 纯前台运行 `sing-box run`（透传信号、stdio 与退出码）；支持直接 `sudo sheath run`（只读定位原用户内核并在未传 `-D` 时隔离至临时工作目录）                                        | `1..4`（启动前）；前台透传子进程退出码 |
 | `sheath service install (-c <file>\|-C <dir>) [-D <dir>] [--scope system\|user] [--no-enable]`          | M3 (Linux) / M5 (Win) | 幂等部署或覆盖更新系统服务（默认开启开机自启，传 `--no-enable` 跳过）；校验配置与证书路径可读性；`--scope system` 强制显式提权并复制锁定内核/宿主                                  | `0`, `1`, `2`, `3`, `4`           |
 | `sheath service remove [--scope system\|user]`                                                          | M3 (Linux) / M5 (Win) | 停止并卸载已安装服务及锁定副本（仅单 scope 安装时自动检测）；需确认或 `-y`                                                                                                          | `0`, `1`, `2`, `4`, `5`           |
 | `sheath service <start\|stop\|restart> [--scope system\|user] [--no-wait] [--timeout <sec>] [--force]` | M3 (Linux) / M5 (Win) | 控制已安装服务；`start`/`restart` 对已绑定配置预检先行（失败返回 `3` 且原进程不受影响），随后异步就绪/停止探针；`--scope system` 统一要求提权                                      | `0`, `1`, `2`, `3`, `4`, `5`, `6` |
@@ -143,7 +143,7 @@ sheath
 1. **首次安装与前台调试**
    ```text
    sheath core install [--mirror https://mirror.example/]   # 拉取最新正式版 (>= 1.14)，校验 SHA-256 并激活
-   sheath run -c ./config.json                              # 前台运行调试（需要特权时传 --elevate）
+   sheath run -c ./config.json                              # 前台运行调试（需要 TUN/特权端口时直接 sudo sheath run -c ./config.json）
    ```
 2. **Linux 无特权后台常驻（用户级服务）**
    ```text
@@ -180,25 +180,25 @@ sheath
   - `dotnet test`（`xunit.v3`）全部通过。
   - 在 Linux（`linux-x64`）下执行 `dotnet publish -c Release`（`TrimMode=full` + `TreatWarningsAsErrors=true`）零警告通过，产物不依赖 `.NET` 运行时与 `libicu`。
 
-### **M2：纯前台运行与显式提权（已完成待瘦身）**
+### **M2：纯前台运行（已完成）**
 - **交付范围**：
-  1. 实现 `sheath run (-c <file>|-C <dir>) [-D <dir>] [--elevate]`：
-     - 校验活动内核完整性与配置参数互斥，默认工作目录 `-D` 指向 `state/`。
-     - **提权边界与属主防护（Linux）**：
-       - **禁止 `sudo sheath`**：所有非服务管理命令检测到 `SUDO_UID` 时直接拦截并返回退出码 `4`（`run` 引导改用 `sheath run --elevate`），纯 `root`（无 `SUDO_UID`）正常放行。
-       - **仅提权 `sing-box` 子进程**：`sheath` 自身保持原用户身份完成参数校验与内核定位，仅通过 `sudo` 拉起 `sing-box`；启动前快速自检 `state/` 是否存在当前用户不可写的常规文件。
-     - **显式 `--elevate` 提权**：默认以当前权限启动；传入 `--elevate` 时直接以平台提权机制启动 `sing-box`。
-     - **纯前台透传**：直接派生前台 `sing-box run`，通过 `PosixSignalRegistration`（Windows 预留 `Console.CancelKeyPress`）透传信号与 stdout/stderr，并透传子进程退出码。
+  1. 实现 `sheath run (-c <file>|-C <dir>) [-D <dir>]`：
+     - 校验活动内核完整性与配置参数互斥，普通用户默认工作目录 `-D` 指向 `state/`。
+     - **提权边界与只读解析（Linux）**：
+       - **`SUDO_UID` / `DOAS_USER` 命令级拦截**：`sheath core` 与 `sheath service ... --scope user` 检测到 `SUDO_UID` / `DOAS_USER` 时直接拦截返回退出码 `4`（纯 `root` 放行）；`sheath run` 与 `sheath service ... --scope system` 允许 `sudo` 执行。
+       - **`sudo` 下只读定位调用者内核（零 P/Invoke）**：`sudo sheath run`（及 `sudo sheath service install --scope system`）按 `XDG_DATA_HOME`/`XDG_CONFIG_HOME` → `getent passwd` → `/etc/passwd` 只读解析原用户 `cores/` 与 `settings.json`（绝不写回原用户目录），未找到时回退系统 `PATH` 内核。
+       - **`sudo` 下工作目录隔离**：未显式传入 `-D` 时将工作目录指向 `/tmp/sheath-run-<guid>` 并在退出时清理，避免在用户 `state/` 留下 root 属主文件。
+     - **纯前台透传**：直接派生前台 `sing-box run`（不接管 TTY stdio，不调用 `setpriv`），通过 `PosixSignalRegistration`（Windows 预留 `Console.CancelKeyPress`）透传信号与子进程退出码。
 - **M2 验收门禁（DoD）**：
   - `dotnet publish -c Release`（`TrimMode=full` + `TreatWarningsAsErrors=true`）零裁剪/AOT 警告。
-  - 前台 `sheath run` 可正常捕获信号优雅退出，且客户端 TUN 显式 `--elevate` 提权场景工作正常。
+  - 前台 `sheath run` 与 `sudo sheath run` 均可正常捕获信号优雅退出，且无权限污染。
 
 ### **M3：Linux / Fedora 原生服务（系统级 + 用户级，兼顾客户端与服务端）**
 - **交付范围**：
-  1. 实现 `sheath service <install|remove> [--scope system|user]`（仅单 scope 安装时自动检测；`--scope system` 强制显式 `sudo` 提权；`install` 幂等覆盖更新且默认开启自启，`--no-enable` 跳过）：
-     - `--scope system`：管理员将已校验内核复制锁定至受保护目录（`/usr/local/lib/sheath/`，`bin_t`），写入 `service-manifest.json`（`schema_version = 1`），生成 `/etc/systemd/system/sheath.service`（`User=sing-box` + 最小 Capabilities：`CAP_NET_ADMIN`、`CAP_NET_RAW`、`CAP_NET_BIND_SERVICE`；`-D` 状态目录对 `sing-box` 可写；`NoNewPrivileges=yes`），检测并触发 `systemd-sysusers`，校验配置及引用证书路径的可读性与 SELinux 上下文（拦截 Enforcing 下非 `bin_t` 路径）。
-     - `--scope user`：生成 `~/.config/systemd/user/sheath.service`，支持 `sing-box 1.14+` `tun.netns` 或非特权服务端监听的零特权运行与 `loginctl enable-linger` 检查，承接 Linux 普通用户后台常驻。
-  2. 通过 `ProcessRunner` + BCL 交付 `service <start|stop|restart|status|logs>`（`--scope system` 操作统一要求 `sudo`；`start`/`restart` 对已绑定配置预检先行 + `journald` 异步就绪探针，检测并提示服务内核 SHA-256 漂移；不生成 Polkit `.rules`，不直接 P/Invoke `libsystemd.so` / `libselinux.so`）。
+  1. 实现 `sheath service <install|remove> [--scope system|user]`（仅单 scope 安装时自动检测；`--scope system` 管理操作要求 `Environment.IsPrivilegedProcess`；`install` 幂等覆盖更新且默认开启自启，`--no-enable` 跳过）：
+     - `--scope system`：管理员将已校验内核复制锁定至受保护目录（`/usr/local/lib/sheath/`，`bin_t`），写入系统级 `service-manifest.json`（`schema_version = 1`），生成 `/etc/systemd/system/sheath.service`（`User=sing-box` + `StateDirectory=sheath` 默认 `-D /var/lib/sheath`，用户显式传 `-D` 时尊重并校验可写性 + 最小 Capabilities：`CAP_NET_ADMIN`、`CAP_NET_RAW`、`CAP_NET_BIND_SERVICE` + `NoNewPrivileges=yes`），检测并触发 `systemd-sysusers`，校验配置及引用证书路径的可读性与 SELinux 上下文（拦截 Enforcing 下非 `bin_t` 路径）。
+     - `--scope user`：禁止 `sudo` 调用；不复制内核，直接引用用户态当前活动内核路径，写入用户态 `service-manifest.json`（`core cleanup` 保护正在被用户级服务引用的版本），生成 `~/.config/systemd/user/sheath.service`，支持 `sing-box 1.14+` `tun.netns` 或非特权服务端监听的零特权运行与 `loginctl enable-linger` 检查。
+  2. 通过 `ProcessRunner` + BCL 交付 `service <start|stop|restart|status|logs>`（`--scope system` 的 `start`/`stop`/`restart` 要求提权，`status`/`logs` 只读查询允许普通用户或 `sudo`；`start`/`restart` 对已绑定配置预检先行 + `journald` 异步就绪探针，检测并提示服务内核 SHA-256 漂移；不生成 Polkit `.rules`，不直接 P/Invoke `libsystemd.so` / `libselinux.so`）。
 - **M3 验收门禁（DoD）**：
   - 在 Fedora（SELinux Enforcing）环境中，`--scope system` 可同时稳定运行客户端（`1.14+` TUN + `auto_redirect`）与服务端（`< 1024` 端口 + 本地证书/ACME）且无 AVC 拒绝日志；`--scope user` 正常运行。
   - 构造坏配置执行 `sheath service restart` 时预检拦截返回退出码 `3`，原运行中内核保持不受影响。

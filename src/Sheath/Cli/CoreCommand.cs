@@ -51,6 +51,8 @@ internal static class CoreCommand
 
         command.SetAction(async (parseResult, token) =>
         {
+            runtime.ProcessPlatform.EnsureNotSudoInvocation();
+
             bool prerelease = parseResult.GetValue(preOption);
             string? rawVersion = CliParsing.GetOptionalNonEmptyArgument(parseResult, versionArg);
             string? mirror = CliParsing.GetOptionalNonEmptyOption(parseResult, mirrorOption);
@@ -119,6 +121,8 @@ internal static class CoreCommand
 
         command.SetAction(async (_, token) =>
         {
+            runtime.ProcessPlatform.EnsureNotSudoInvocation();
+
             CoreListResult result = await CreateManager(runtime).ListAsync(token);
 
             if (result.Entries.Count > 0)
@@ -201,6 +205,8 @@ internal static class CoreCommand
 
         command.SetAction(async (parseResult, token) =>
         {
+            runtime.ProcessPlatform.EnsureNotSudoInvocation();
+
             string? rawVersion = CliParsing.GetOptionalNonEmptyArgument(parseResult, versionArg);
             bool previous = parseResult.GetValue(previousOption);
             bool system = parseResult.GetValue(systemOption);
@@ -269,6 +275,8 @@ internal static class CoreCommand
 
         command.SetAction(async (parseResult, token) =>
         {
+            runtime.ProcessPlatform.EnsureNotSudoInvocation();
+
             bool dryRun = parseResult.GetValue(dryRunOption);
             bool assumeYes = parseResult.GetValue(yesOption);
 

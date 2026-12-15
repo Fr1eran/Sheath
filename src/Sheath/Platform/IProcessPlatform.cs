@@ -1,8 +1,14 @@
+using Sheath.Core;
+
 namespace Sheath.Platform;
 
 internal interface IProcessPlatform
 {
+    bool IsSudoInvocation();
+
     void EnsureNotSudoInvocation();
+
+    SheathPaths ResolveCallerPaths(SheathPaths defaultPaths);
 
     void EnsureStateDirectoryWritable(string stateDir);
 
@@ -10,8 +16,6 @@ internal interface IProcessPlatform
         string executablePath,
         IReadOnlyList<string> arguments,
         string workingDirectory,
-        bool elevate,
-        bool nonInteractive = false,
         CancellationToken ct = default
     );
 }

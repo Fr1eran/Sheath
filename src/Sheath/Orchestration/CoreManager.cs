@@ -52,10 +52,13 @@ internal sealed class CoreManager(
     CoreStore coreStore,
     SettingsStore settingsStore,
     CoreInspector inspector,
-    CoreLocator? coreLocator = null
+    CoreLocator? coreLocator = null,
+    ServiceManifestStore? serviceManifestStore = null
 )
 {
     private readonly CoreLocator _coreLocator = coreLocator ?? new CoreLocator(paths);
+    private readonly ServiceManifestStore _serviceManifestStore =
+        serviceManifestStore ?? new ServiceManifestStore(paths);
 
     internal static string NormalizeVersion(string rawVersion) =>
         rawVersion.Trim().TrimStart('v', 'V');
@@ -320,24 +323,40 @@ internal sealed class CoreManager(
         CancellationToken ct = default
     )
     {
+        IReadOnlyList<string> candidates = await coreStore.GetCleanupCandidatesAsync(ct);
+        List<string> plannedCandidates = [];
+        List<string> protectedByService = [];
+
+        foreach (string candidate in candidates)
+        {
+            if (await _serviceManifestStore.IsCoreVersionReferencedByUserServiceAsync(candidate, ct))
+            {
+                protectedByService.Add(candidate);
+            }
+            else
+            {
+                plannedCandidates.Add(candidate);
+            }
+        }
+
         if (dryRun)
         {
-            IReadOnlyList<string> candidates = await coreStore.GetCleanupCandidatesAsync(ct);
             return new CoreCleanupResult(
                 DryRun: true,
-                PlannedVersions: candidates,
+                PlannedVersions: plannedCandidates,
                 RemovedVersions: [],
-                SkippedVersions: []
+                SkippedVersions: protectedByService
             );
         }
 
-        CorePruneResult result = await coreStore.CleanupAsync(ct);
-        List<string> planned = [.. result.RemovedVersions, .. result.SkippedVersions];
+        CorePruneResult result = await coreStore.CleanupAsync(protectedByService, ct);
+        List<string> skipped = [.. result.SkippedVersions, .. protectedByService];
+        List<string> planned = [.. result.RemovedVersions, .. skipped];
         return new CoreCleanupResult(
             DryRun: false,
             PlannedVersions: planned,
             RemovedVersions: result.RemovedVersions,
-            SkippedVersions: result.SkippedVersions
+            SkippedVersions: skipped
         );
     }
 

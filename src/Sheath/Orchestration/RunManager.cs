@@ -6,9 +6,7 @@ namespace Sheath.Orchestration;
 internal sealed record RunRequest(
     string? ConfigFilePath = null,
     string? ConfigDirectoryPath = null,
-    string? WorkingDirectory = null,
-    bool Elevate = false,
-    bool NonInteractive = false
+    string? WorkingDirectory = null
 );
 
 internal sealed record RunResult(
@@ -40,39 +38,79 @@ internal sealed class RunManager(
     {
         ArgumentNullException.ThrowIfNull(request);
 
-        processPlatform.EnsureNotSudoInvocation();
-
-        string stateDir = paths.StateDir;
-        processPlatform.EnsureStateDirectoryWritable(stateDir);
+        bool isSudoInvocation = processPlatform.IsSudoInvocation();
+        if (!isSudoInvocation)
+        {
+            processPlatform.EnsureStateDirectoryWritable(paths.StateDir);
+        }
 
         (string Path, bool IsDirectory) config = ResolveConfig(
             request.ConfigFilePath,
             request.ConfigDirectoryPath
         );
 
-        string workingDirectory = !string.IsNullOrWhiteSpace(request.WorkingDirectory)
-            ? Path.GetFullPath(request.WorkingDirectory.Trim())
-            : stateDir;
+        bool hasExplicitWorkingDir = !string.IsNullOrWhiteSpace(request.WorkingDirectory);
 
-        ResolvedCoreBinary coreBinary = await coreBinaryResolver.ResolveAsync(ct: ct);
-        StoreHelper.EnsureDirectory(stateDir, StateDirMode);
+        SheathPaths effectiveCorePaths = isSudoInvocation
+            ? processPlatform.ResolveCallerPaths(paths)
+            : paths;
 
-        string[] foregroundArgs = BuildSingBoxRunArguments(config, workingDirectory);
-        int exitCode = await processPlatform.RunForegroundAsync(
-            coreBinary.BinaryPath,
-            foregroundArgs,
-            workingDirectory,
-            request.Elevate,
-            request.NonInteractive,
-            ct
-        );
+        CoreBinaryResolver effectiveResolver = isSudoInvocation && !ReferenceEquals(effectiveCorePaths, paths)
+            ? new CoreBinaryResolver(effectiveCorePaths)
+            : coreBinaryResolver;
 
-        return new RunResult(
-            ExitCode: exitCode,
-            ConfigPath: config.Path,
-            IsDirectory: config.IsDirectory,
-            WorkingDirectory: workingDirectory
-        );
+        ResolvedCoreBinary coreBinary = await effectiveResolver.ResolveAsync(ct: ct);
+
+        string? tempWorkingDir = null;
+        string workingDirectory;
+        if (hasExplicitWorkingDir)
+        {
+            workingDirectory = Path.GetFullPath(request.WorkingDirectory!.Trim());
+        }
+        else if (isSudoInvocation)
+        {
+            tempWorkingDir = Path.Combine(Path.GetTempPath(), $"sheath-run-{Guid.NewGuid():N}");
+            StoreHelper.EnsureDirectory(tempWorkingDir, StateDirMode);
+            workingDirectory = tempWorkingDir;
+        }
+        else
+        {
+            string stateDir = paths.StateDir;
+            StoreHelper.EnsureDirectory(stateDir, StateDirMode);
+            workingDirectory = stateDir;
+        }
+
+        try
+        {
+            string[] foregroundArgs = BuildSingBoxRunArguments(config, workingDirectory);
+            int exitCode = await processPlatform.RunForegroundAsync(
+                coreBinary.BinaryPath,
+                foregroundArgs,
+                workingDirectory,
+                ct
+            );
+
+            return new RunResult(
+                ExitCode: exitCode,
+                ConfigPath: config.Path,
+                IsDirectory: config.IsDirectory,
+                WorkingDirectory: workingDirectory
+            );
+        }
+        finally
+        {
+            if (tempWorkingDir is not null && Directory.Exists(tempWorkingDir))
+            {
+                try
+                {
+                    Directory.Delete(tempWorkingDir, recursive: true);
+                }
+                catch
+                {
+                    // Best-effort cleanup of temporary working directory
+                }
+            }
+        }
     }
 
     private static (string Path, bool IsDirectory) ResolveConfig(

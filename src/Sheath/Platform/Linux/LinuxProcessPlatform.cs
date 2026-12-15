@@ -1,6 +1,6 @@
 using System.Diagnostics;
-using System.Globalization;
 using System.Runtime.InteropServices;
+using Sheath.Core;
 
 namespace Sheath.Platform.Linux;
 
@@ -13,9 +13,8 @@ internal sealed partial class LinuxProcessPlatform : IProcessPlatform
     private const int EPerm = 1;
     private const int EAcces = 13;
     private const int ERofs = 30;
-    private const string SetprivCaps = "-all,+net_admin,+net_bind_service,+sys_ptrace,+dac_read_search";
 
-    internal bool IsSudoInvocation() =>
+    public bool IsSudoInvocation() =>
         IsSudoInvocation(Environment.IsPrivilegedProcess, Environment.GetEnvironmentVariable);
 
     internal static bool IsSudoInvocation(
@@ -31,9 +30,74 @@ internal sealed partial class LinuxProcessPlatform : IProcessPlatform
         if (IsSudoInvocation())
         {
             throw new UnauthorizedAccessException(
-                "Running sheath under sudo is not supported. Run sheath directly (use 'sheath run --elevate' to elevate sing-box)."
+                "Running this command under sudo or doas is not supported. Run it as your normal user."
             );
         }
+    }
+
+    public SheathPaths ResolveCallerPaths(SheathPaths defaultPaths) =>
+        ResolveCallerPaths(
+            defaultPaths,
+            Environment.IsPrivilegedProcess,
+            Environment.GetEnvironmentVariable
+        );
+
+    internal static SheathPaths ResolveCallerPaths(
+        SheathPaths defaultPaths,
+        bool isPrivilegedProcess,
+        Func<string, string?> getEnvironmentVariable,
+        Func<string, string?>? tryGetentPasswd = null,
+        Func<IEnumerable<string>>? readEtcPasswd = null
+    )
+    {
+        ArgumentNullException.ThrowIfNull(defaultPaths);
+        ArgumentNullException.ThrowIfNull(getEnvironmentVariable);
+
+        if (!isPrivilegedProcess)
+        {
+            return defaultPaths;
+        }
+
+        string? callerKey =
+            GetNonEmptyEnv(getEnvironmentVariable, "SUDO_UID")
+            ?? GetNonEmptyEnv(getEnvironmentVariable, "SUDO_USER")
+            ?? GetNonEmptyEnv(getEnvironmentVariable, "DOAS_USER");
+
+        if (callerKey is null)
+        {
+            return defaultPaths;
+        }
+
+        string? xdgDataHome = GetNonEmptyEnv(getEnvironmentVariable, "XDG_DATA_HOME");
+        string? xdgConfigHome = GetNonEmptyEnv(getEnvironmentVariable, "XDG_CONFIG_HOME");
+
+        string? dataRoot = xdgDataHome is not null ? Path.Combine(xdgDataHome, "sheath") : null;
+        string? configRoot = xdgConfigHome is not null ? Path.Combine(xdgConfigHome, "sheath") : null;
+
+        if (dataRoot is null || configRoot is null)
+        {
+            string? homeDir = ResolveCallerHomeDirectory(
+                callerKey,
+                tryGetentPasswd ?? TryGetentPasswdLine,
+                readEtcPasswd ?? ReadEtcPasswdLines
+            );
+
+            if (!string.IsNullOrWhiteSpace(homeDir))
+            {
+                dataRoot ??= Path.Combine(homeDir, ".local", "share", "sheath");
+                configRoot ??= Path.Combine(homeDir, ".config", "sheath");
+            }
+        }
+
+        if (dataRoot is null && configRoot is null)
+        {
+            return defaultPaths;
+        }
+
+        return new SheathPaths(
+            dataRoot ?? defaultPaths.DataRoot,
+            configRoot ?? defaultPaths.ConfigRoot
+        );
     }
 
     public void EnsureStateDirectoryWritable(string stateDir)
@@ -79,31 +143,15 @@ internal sealed partial class LinuxProcessPlatform : IProcessPlatform
     internal static ProcessStartInfo BuildForegroundStartInfo(
         string executablePath,
         IReadOnlyList<string> arguments,
-        string workingDirectory,
-        bool elevate,
-        bool nonInteractive = false,
-        uint? uid = null,
-        uint? gid = null
+        string workingDirectory
     )
     {
         var startInfo = new ProcessStartInfo
         {
-            FileName = elevate ? "sudo" : executablePath,
+            FileName = executablePath,
             WorkingDirectory = workingDirectory,
             UseShellExecute = false,
         };
-
-        if (elevate)
-        {
-            if (nonInteractive)
-            {
-                startInfo.ArgumentList.Add("-n");
-            }
-
-            startInfo.ArgumentList.Add("--");
-            AddSetprivArguments(startInfo.ArgumentList, uid ?? GetUid(), gid ?? GetGid());
-            startInfo.ArgumentList.Add(executablePath);
-        }
 
         foreach (string arg in arguments)
         {
@@ -117,17 +165,13 @@ internal sealed partial class LinuxProcessPlatform : IProcessPlatform
         string executablePath,
         IReadOnlyList<string> arguments,
         string workingDirectory,
-        bool elevate,
-        bool nonInteractive = false,
         CancellationToken ct = default
     )
     {
         ProcessStartInfo startInfo = BuildForegroundStartInfo(
             executablePath,
             arguments,
-            workingDirectory,
-            elevate,
-            nonInteractive
+            workingDirectory
         );
 
         using var process = new Process { StartInfo = startInfo };
@@ -173,19 +217,100 @@ internal sealed partial class LinuxProcessPlatform : IProcessPlatform
         }
     }
 
-    private static void AddSetprivArguments(IList<string> argumentList, uint uid, uint gid)
+    private static string? GetNonEmptyEnv(Func<string, string?> getEnv, string name)
     {
-        argumentList.Add("setpriv");
-        argumentList.Add($"--reuid={uid.ToString(CultureInfo.InvariantCulture)}");
-        argumentList.Add($"--regid={gid.ToString(CultureInfo.InvariantCulture)}");
-        argumentList.Add("--init-groups");
-        argumentList.Add("--no-new-privs");
-        argumentList.Add("--reset-env");
-        argumentList.Add($"--inh-caps={SetprivCaps}");
-        argumentList.Add($"--ambient-caps={SetprivCaps}");
-        argumentList.Add($"--bounding-set={SetprivCaps}");
-        argumentList.Add("--");
+        string? value = getEnv(name);
+        return string.IsNullOrWhiteSpace(value) ? null : value.Trim();
     }
+
+    private static string? ResolveCallerHomeDirectory(
+        string callerKey,
+        Func<string, string?> tryGetentPasswd,
+        Func<IEnumerable<string>> readEtcPasswd
+    )
+    {
+        string? getentLine = tryGetentPasswd(callerKey);
+        if (!string.IsNullOrWhiteSpace(getentLine))
+        {
+            string? home = ParsePasswdHomeDirectory(getentLine);
+            if (!string.IsNullOrWhiteSpace(home))
+            {
+                return home;
+            }
+        }
+
+        foreach (string line in readEtcPasswd())
+        {
+            if (string.IsNullOrWhiteSpace(line) || line.StartsWith('#'))
+            {
+                continue;
+            }
+
+            string[] parts = line.Split(':');
+            if (parts.Length >= 6
+                && (string.Equals(parts[0], callerKey, StringComparison.Ordinal)
+                    || string.Equals(parts[2], callerKey, StringComparison.Ordinal))
+                && !string.IsNullOrWhiteSpace(parts[5]))
+            {
+                return parts[5];
+            }
+        }
+
+        return null;
+    }
+
+    internal static string? ParsePasswdHomeDirectory(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return null;
+        }
+
+        string[] parts = line.TrimEnd('\r', '\n').Split(':');
+        return parts.Length >= 6 && !string.IsNullOrWhiteSpace(parts[5])
+            ? parts[5]
+            : null;
+    }
+
+    private static string? TryGetentPasswdLine(string callerKey)
+    {
+        try
+        {
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = "getent",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+            };
+            startInfo.ArgumentList.Add("passwd");
+            startInfo.ArgumentList.Add(callerKey);
+
+            using var process = Process.Start(startInfo);
+            if (process is null)
+            {
+                return null;
+            }
+
+            string output = process.StandardOutput.ReadToEnd();
+            process.WaitForExit(5000);
+            if (!process.HasExited || process.ExitCode != 0)
+            {
+                return null;
+            }
+
+            using var reader = new StringReader(output);
+            return reader.ReadLine();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static IEnumerable<string> ReadEtcPasswdLines() =>
+        File.Exists("/etc/passwd") ? File.ReadLines("/etc/passwd") : [];
 
     private static bool IsPermissionErrno(int errno) =>
         errno is EAcces or EPerm or ERofs;
@@ -194,12 +319,6 @@ internal sealed partial class LinuxProcessPlatform : IProcessPlatform
         new(
             $"State path '{targetPath}' is not writable by the current user. Fix ownership with: sudo chown -R {Environment.UserName} \"{stateDir}\""
         );
-
-    [LibraryImport("libc", EntryPoint = "getuid")]
-    private static partial uint GetUid();
-
-    [LibraryImport("libc", EntryPoint = "getgid")]
-    private static partial uint GetGid();
 
     [LibraryImport("libc", EntryPoint = "kill", SetLastError = true)]
     private static partial int Kill(int pid, int sig);

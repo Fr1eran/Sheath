@@ -1,3 +1,5 @@
+using Sheath.Core;
+
 namespace Sheath.Platform.Windows;
 
 internal sealed class WindowsProcessPlatform : IProcessPlatform
@@ -5,7 +7,13 @@ internal sealed class WindowsProcessPlatform : IProcessPlatform
     private static PlatformNotSupportedException NotImplemented() =>
         new("Windows process platform support is planned for M5.");
 
-    public void EnsureNotSudoInvocation() => throw NotImplemented();
+    public bool IsSudoInvocation() => false;
+
+    public void EnsureNotSudoInvocation()
+    {
+    }
+
+    public SheathPaths ResolveCallerPaths(SheathPaths defaultPaths) => defaultPaths;
 
     public void EnsureStateDirectoryWritable(string stateDir) =>
         throw NotImplemented();
@@ -14,8 +22,6 @@ internal sealed class WindowsProcessPlatform : IProcessPlatform
         string executablePath,
         IReadOnlyList<string> arguments,
         string workingDirectory,
-        bool elevate,
-        bool nonInteractive = false,
         CancellationToken ct = default
     ) => throw NotImplemented();
 }

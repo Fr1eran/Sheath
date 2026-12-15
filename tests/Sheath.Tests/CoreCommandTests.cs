@@ -8,6 +8,7 @@ using System.Text;
 using System.Text.Json;
 using Sheath.Cli;
 using Sheath.Core;
+using Sheath.Platform;
 
 namespace Sheath.Tests;
 
@@ -484,10 +485,37 @@ public sealed class CoreCommandTests : IDisposable
         Assert.Contains("schema version", result.Stderr, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Theory]
+    [InlineData("list")]
+    [InlineData("install")]
+    [InlineData("use", "1.14.0")]
+    [InlineData("cleanup", "--dry-run")]
+    public async Task CoreCommands_WhenSudoOrDoasInvocation_ReturnExitCode4(params string[] subArgs)
+    {
+        CommandResult result = await InvokeAsync(
+            ["core", .. subArgs],
+            processPlatform: new SudoGuardTestPlatform(isSudo: true));
+
+        Assert.Equal(ExitCodes.PermissionDenied, result.ExitCode);
+        Assert.Contains("ERROR:", result.Stderr, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CoreList_WhenPureRootWithoutSudoOrDoasEnv_ReturnsSuccess()
+    {
+        CommandResult result = await InvokeAsync(
+            ["core", "list"],
+            processPlatform: new SudoGuardTestPlatform(isSudo: false));
+
+        Assert.Equal(ExitCodes.Success, result.ExitCode);
+        Assert.Contains("Core mode", result.Stdout, StringComparison.Ordinal);
+    }
+
     private async Task<CommandResult> InvokeAsync(
         string[] args,
         Func<HttpClient>? httpClientFactory = null,
-        IProcessRunner? processRunner = null)
+        IProcessRunner? processRunner = null,
+        IProcessPlatform? processPlatform = null)
     {
         using var stdout = new StringWriter();
         using var stderr = new StringWriter();
@@ -499,7 +527,8 @@ public sealed class CoreCommandTests : IDisposable
             output: output,
             processRunner: processRunner,
             gitHubHttpClientFactory: httpClientFactory,
-            tokenResolver: () => null);
+            tokenResolver: () => null,
+            processPlatform: processPlatform);
         root.Add(CoreCommand.Build(runtime, yesOption));
 
         int exitCode = await Program.InvokeAsync(
@@ -645,4 +674,30 @@ public sealed class CoreCommandTests : IDisposable
         };
 
     private sealed record CommandResult(int ExitCode, string Stdout, string Stderr);
+
+    private sealed class SudoGuardTestPlatform(bool isSudo) : IProcessPlatform
+    {
+        public bool IsSudoInvocation() => isSudo;
+
+        public void EnsureNotSudoInvocation()
+        {
+            if (isSudo)
+            {
+                throw new UnauthorizedAccessException(
+                    "Running this command under sudo or doas is not supported. Run it as your normal user.");
+            }
+        }
+
+        public SheathPaths ResolveCallerPaths(SheathPaths defaultPaths) => defaultPaths;
+
+        public void EnsureStateDirectoryWritable(string stateDir)
+        {
+        }
+
+        public Task<int> RunForegroundAsync(
+            string executablePath,
+            IReadOnlyList<string> arguments,
+            string workingDirectory,
+            CancellationToken ct = default) => Task.FromResult(0);
+    }
 }
