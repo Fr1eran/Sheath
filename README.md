@@ -8,7 +8,8 @@
     1. **配置绝对零侵入**：绝不生成、改写、合并或格式化用户的 JSON/JSONC 配置，配置校验完全委托外部 `sing-box check`。
   2. **外部内核解耦 + 指纹锁定**：复用外部官方 `sing-box`（1.14+）二进制，注册服务时锁定绝对路径与 SHA-256 指纹。
   3. **零任意执行 IPC**：绝不监听本地 HTTP/TCP 端口，绝不接受外部动态 `bin_path` 提权执行。
-  4. **OS 原生机制优先**：Linux 委托 `systemd` + `Polkit` + `journald`（同时支持 `--scope system` 与 `--scope user`）；Windows 采用单二进制 `_service` 托管 SCM + Job Object + 只读 ACL 命名管道。
+    4. **OS 原生机制优先**：Linux 委托 `systemd` + `journald`（同时支持 `--scope system` 与 `--scope user`
+       ）；Windows（M5）采用单二进制 `_service` 托管 SCM + Job Object + 轮转日志文件。
 
 详细技术栈与实施路线请见 [ROADMAP.md](./ROADMAP.md)。
 
@@ -99,6 +100,9 @@ sheath core cleanup -y
 ```sh
 sheath run -c /path/to/config.json
 sheath run -C /path/to/confdir -D /path/to/workdir
+
+# 需要 TUN 网卡或 <1024 特权端口时，直接使用 sudo 运行
+sudo sheath run -c /path/to/config.json
 ```
 
 ### 3. 安装与管理 `systemd` 服务
@@ -129,7 +133,8 @@ sudo sheath service remove --scope system -y
 
 ## 卸载
 
-使用 `scripts/uninstall.sh` 卸载 `sheath`：
+使用 `scripts/uninstall.sh` 卸载 `sheath`（**请以普通用户身份运行，切勿使用 `sudo sh`**；脚本在需要移除 `--scope system`
+服务、系统目录二进制或 `/var/lib/sheath` 时会自动调用 `sudo`）：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Fr1eran/Sheath/main/scripts/uninstall.sh | sh
@@ -146,3 +151,9 @@ curl -fsSL https://raw.githubusercontent.com/Fr1eran/Sheath/main/scripts/uninsta
 # 非交互式卸载并清理 sheath 托管数据
 curl -fsSL https://raw.githubusercontent.com/Fr1eran/Sheath/main/scripts/uninstall.sh | sh -s -- --purge -y
 ```
+
+---
+
+## 许可证
+
+本项目基于 [MIT License](./LICENSE) 开源。

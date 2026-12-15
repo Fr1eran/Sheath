@@ -196,7 +196,11 @@ sheath
 ### **M3：Linux / Fedora 原生服务（系统级 + 用户级，兼顾客户端与服务端）**
 - **交付范围**：
   1. 实现 `sheath service <install|remove> [--scope system|user]`（仅单 scope 安装时自动检测；`--scope system` 管理操作要求 `Environment.IsPrivilegedProcess`；`install` 幂等覆盖更新且默认开启自启，`--no-enable` 跳过）：
-     - `--scope system`：管理员将已校验内核复制锁定至受保护目录（`/usr/local/lib/sheath/`，`bin_t`），写入系统级 `service-manifest.json`（`schema_version = 1`），生成 `/etc/systemd/system/sheath.service`（`User=sing-box` + `StateDirectory=sheath` 默认 `-D /var/lib/sheath`，用户显式传 `-D` 时尊重并校验可写性 + 最小 Capabilities：`CAP_NET_ADMIN`、`CAP_NET_RAW`、`CAP_NET_BIND_SERVICE` + `NoNewPrivileges=yes`），检测并触发 `systemd-sysusers`，校验配置及引用证书路径的可读性与 SELinux 上下文（拦截 Enforcing 下非 `bin_t` 路径）。
+      - `--scope system`：管理员将已校验内核复制锁定至受保护路径（`/usr/local/libexec/sheath/sing-box`，`bin_t`），写入系统级
+        `/usr/local/lib/sheath/service-manifest.json`（`schema_version = 1`），生成 `/etc/systemd/system/sheath.service`（
+        `User=sing-box` + `StateDirectory=sheath` 默认 `-D /var/lib/sheath`，用户显式传 `-D` 时尊重并校验可写性 + 最小
+        Capabilities：`CAP_NET_ADMIN`、`CAP_NET_RAW`、`CAP_NET_BIND_SERVICE` + `NoNewPrivileges=yes`），检测并触发
+        `systemd-sysusers`，校验配置及引用证书路径的可读性与 SELinux 上下文（拦截 Enforcing 下非 `bin_t` 路径）。
      - `--scope user`：禁止 `sudo` 调用；不复制内核，直接引用用户态当前活动内核路径，写入用户态 `service-manifest.json`（`core cleanup` 保护正在被用户级服务引用的版本），生成 `~/.config/systemd/user/sheath.service`，支持 `sing-box 1.14+` `tun.netns` 或非特权服务端监听的零特权运行与 `loginctl enable-linger` 检查。
   2. 通过 `ProcessRunner` + BCL 交付 `service <start|stop|restart|status|logs>`（`--scope system` 的 `start`/`stop`/`restart` 要求提权，`status`/`logs` 只读查询允许普通用户或 `sudo`；`start`/`restart` 对已绑定配置预检先行 + `journald` 异步就绪探针，检测并提示服务内核 SHA-256 漂移；不生成 Polkit `.rules`，不直接 P/Invoke `libsystemd.so` / `libselinux.so`）。
 - **M3 验收门禁（DoD）**：

@@ -248,6 +248,9 @@ handle_data_purge() {
 
 main() {
     parse_args "$@"
+    if [ -n "${SUDO_UID:-}" ]; then
+        die "Do not run uninstall.sh with sudo. Run it as your normal user; the script invokes sudo automatically when removing system-scope services, system binaries, or /var/lib/sheath."
+    fi
     remove_services
     remove_binaries
     handle_data_purge

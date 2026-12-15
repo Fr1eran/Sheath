@@ -45,7 +45,9 @@ cleanup() {
     fi
 }
 
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 parse_args() {
     while [ "$#" -gt 0 ]; do
@@ -160,6 +162,25 @@ verify_checksum() {
     fi
 }
 
+check_install_dir_writable() {
+    target_dir="$1"
+    if [ -e "$target_dir" ]; then
+        [ -d "$target_dir" ] || die "Target path '$target_dir' exists and is not a directory."
+        [ -w "$target_dir" ] || die "Target directory '$target_dir' is not writable. Re-run with sudo or specify a writable directory via --dir <path>."
+        return 0
+    fi
+
+    parent_dir="$target_dir"
+    while [ ! -e "$parent_dir" ]; do
+        next_parent="$(dirname "$parent_dir")"
+        [ "$next_parent" != "$parent_dir" ] || break
+        parent_dir="$next_parent"
+    done
+
+    [ -d "$parent_dir" ] || die "Parent path '$parent_dir' for '$target_dir' is not a directory."
+    [ -w "$parent_dir" ] || die "Cannot create target directory '$target_dir' (parent '$parent_dir' is not writable). Re-run with sudo or specify a writable directory via --dir <path>."
+}
+
 main() {
     parse_args "$@"
     detect_platform
@@ -178,6 +199,8 @@ main() {
             INSTALL_DIR="${INSTALL_DIR%/}"
             ;;
     esac
+
+    check_install_dir_writable "$INSTALL_DIR"
 
     if [ -n "$VERSION" ]; then
         TAG="$VERSION"
