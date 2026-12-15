@@ -256,7 +256,7 @@ main() {
         *)
             printf '\nNote: %s is not in your PATH.\n' "$INSTALL_DIR"
             printf 'Add it to your shell profile:\n'
-            printf '  export PATH="%s:$PATH"\n' "$INSTALL_DIR"
+            printf '  export PATH="%s:%s"\n' "$INSTALL_DIR" "\$PATH"
             ;;
     esac
 
