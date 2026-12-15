@@ -1,5 +1,6 @@
 using System.CommandLine;
 using System.Globalization;
+using Sheath.Core;
 using Sheath.Orchestration;
 
 namespace Sheath.Cli;
@@ -24,15 +25,16 @@ internal static class StatusCommand
         {
             bool verbose = parseResult.GetValue(verboseOption);
             RuntimeStatusSnapshot snapshot = await runtime.RuntimeBackend.ProbeAsync(ct);
+            CoreListResult coreList = await runtime.CreateCoreManager().ListAsync(ct: ct);
+            ProfilesManifestDto profiles = await runtime.ProfileStore.LoadManifestAsync(ct);
 
             if (verbose)
             {
-                CoreListResult coreList = await runtime.CreateCoreManager().ListAsync(ct: ct);
-                runtime.Output.WriteTree(BuildVerboseTree(snapshot, coreList));
+                runtime.Output.WriteTree(BuildVerboseTree(snapshot, coreList, profiles));
             }
             else
             {
-                WriteSummaryPanel(runtime.Output, snapshot);
+                WriteSummaryPanel(runtime.Output, snapshot, coreList, profiles);
             }
 
             return snapshot.IsRunning
@@ -43,8 +45,18 @@ internal static class StatusCommand
         return command;
     }
 
-    private static void WriteSummaryPanel(CliOutput output, RuntimeStatusSnapshot snapshot)
+    private static void WriteSummaryPanel(
+        CliOutput output,
+        RuntimeStatusSnapshot snapshot,
+        CoreListResult coreList,
+        ProfilesManifestDto profiles)
     {
+        (CoreListEntry? activeEntry, CoreListEntry? pendingEntry, string activeDisplay, string _) =
+            ResolveCoreSummary(coreList);
+        string configuredCoreDisplay = coreList.PreferSystemCore || activeEntry is null
+            ? activeDisplay
+            : $"{activeEntry.Version} ({coreList.ActiveChannel.ToString().ToLowerInvariant()})";
+
         var rows = new List<(string Key, string Value)>
         {
             ("State", FormatState(snapshot.State)),
@@ -53,6 +65,11 @@ internal static class StatusCommand
         if (snapshot.Pid is { } pid)
         {
             rows.Add(("PID", pid.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        if (snapshot.IsRunning || snapshot.IsStale)
+        {
+            rows.Add(("Elevated", snapshot.Elevated ? "yes" : "no"));
         }
 
         if (snapshot.Uptime is { } uptime)
@@ -67,11 +84,29 @@ internal static class StatusCommand
 
         if (!string.IsNullOrWhiteSpace(snapshot.CoreVersion))
         {
-            string coreDisplay = snapshot.CoreChannel is { } channel
+            string runningCoreDisplay = snapshot.CoreChannel is { } channel
                 ? $"{snapshot.CoreVersion} ({channel.ToString().ToLowerInvariant()})"
                 : snapshot.CoreVersion;
-            rows.Add(("Core", coreDisplay));
+            bool hasActiveDrift = !coreList.PreferSystemCore
+                && activeEntry is not null
+                && !string.Equals(runningCoreDisplay, configuredCoreDisplay, StringComparison.Ordinal);
+            rows.Add((
+                "Core",
+                hasActiveDrift
+                    ? $"{runningCoreDisplay} (active: {configuredCoreDisplay})"
+                    : runningCoreDisplay));
         }
+        else
+        {
+            rows.Add(("Core", configuredCoreDisplay));
+        }
+
+        if (pendingEntry is not null)
+        {
+            rows.Add(("Pending", pendingEntry.Version));
+        }
+
+        rows.Add(("Profile", string.IsNullOrWhiteSpace(profiles.ActiveProfile) ? "none" : profiles.ActiveProfile));
 
         if (!string.IsNullOrWhiteSpace(snapshot.ConfigPath))
         {
@@ -83,20 +118,20 @@ internal static class StatusCommand
             rows.Add(("Log", snapshot.LogPath));
         }
 
+        if (snapshot.Warnings.Count > 0)
+        {
+            rows.Add(("Warnings", $"{snapshot.Warnings.Count} ({string.Join("; ", snapshot.Warnings)})"));
+        }
+
         output.WriteKeyValuePanel("sheath status", rows);
     }
 
-    private static CliTreeNode BuildVerboseTree(RuntimeStatusSnapshot snapshot, CoreListResult coreList)
+    private static CliTreeNode BuildVerboseTree(
+        RuntimeStatusSnapshot snapshot,
+        CoreListResult coreList,
+        ProfilesManifestDto profiles)
     {
-        CoreListEntry? activeEntry = coreList.Entries.FirstOrDefault(static e => e.IsActive);
-        CoreListEntry? pendingEntry = coreList.Entries.FirstOrDefault(e =>
-            e.IsPending && e.Channel == coreList.ActiveChannel);
-
-        string activeDisplay = coreList.PreferSystemCore
-            ? coreList.ExternalCore?.BinaryPath ?? "system (not found)"
-            : activeEntry?.Version ?? "none";
-
-        string pendingDisplay = pendingEntry?.Version ?? "none";
+        (_, _, string activeDisplay, string pendingDisplay) = ResolveCoreSummary(coreList);
 
         var coreNode = new CliTreeNode(
             "Core",
@@ -112,6 +147,7 @@ internal static class StatusCommand
             "Config",
             Children:
             [
+                new CliTreeNode("Profile", string.IsNullOrWhiteSpace(profiles.ActiveProfile) ? "none" : profiles.ActiveProfile),
                 new CliTreeNode("Path", snapshot.ConfigPath ?? "n/a"),
                 new CliTreeNode(
                     "Type",
@@ -142,6 +178,21 @@ internal static class StatusCommand
         return new CliTreeNode(
             "sheath status",
             Children: [coreNode, configNode, runtimeNode, warningsNode]);
+    }
+
+    private static (CoreListEntry? ActiveEntry, CoreListEntry? PendingEntry, string ActiveDisplay, string PendingDisplay)
+        ResolveCoreSummary(CoreListResult coreList)
+    {
+        CoreListEntry? activeEntry = coreList.Entries.FirstOrDefault(static e => e.IsActive);
+        CoreListEntry? pendingEntry = coreList.Entries.FirstOrDefault(e =>
+            e.IsPending && e.Channel == coreList.ActiveChannel);
+
+        string activeDisplay = coreList.PreferSystemCore
+            ? coreList.ExternalCore?.BinaryPath ?? "system (not found)"
+            : activeEntry?.Version ?? "none";
+
+        string pendingDisplay = pendingEntry?.Version ?? "none";
+        return (activeEntry, pendingEntry, activeDisplay, pendingDisplay);
     }
 
     private static string FormatState(RuntimeInstanceState state) =>

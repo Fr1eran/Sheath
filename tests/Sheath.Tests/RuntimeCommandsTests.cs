@@ -184,6 +184,7 @@ public sealed class RuntimeCommandsTests : IDisposable
             Pid: 888,
             Uptime: TimeSpan.FromSeconds(95),
             RssBytes: 2048,
+            Elevated: true,
             CoreVersion: "1.14.0",
             CoreChannel: CoreChannel.Stable,
             ConfigPath: "/etc/sing-box/config.json",
@@ -195,13 +196,67 @@ public sealed class RuntimeCommandsTests : IDisposable
         Assert.Equal(ExitCodes.Success, running.ExitCode);
         Assert.Contains("running", running.Stdout);
         Assert.Contains("888", running.Stdout);
+        Assert.Contains("Elevated", running.Stdout);
+        Assert.Contains("yes", running.Stdout);
+        Assert.Contains("Profile", running.Stdout);
+        Assert.Contains("Warnings", running.Stdout);
+        Assert.Contains("warn-line-1", running.Stdout);
 
         CommandResult verbose = await InvokeAsync(["status", "--verbose"], new FakeProcessPlatform(), backend);
         Assert.Equal(ExitCodes.Success, verbose.ExitCode);
         Assert.Contains("Core", verbose.Stdout);
         Assert.Contains("Channel: stable", verbose.Stdout);
         Assert.Contains("Pending: none", verbose.Stdout);
+        Assert.Contains("Profile: none", verbose.Stdout);
         Assert.Contains("warn-line-1", verbose.Stdout);
+    }
+
+    [Fact]
+    public async Task StatusCommand_NotRunning_ShowsCorePendingAndActiveProfileInDefaultView()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Directory.CreateDirectory(Path.GetDirectoryName(_paths.GetCoreManifestPath())!);
+        await File.WriteAllTextAsync(
+            _paths.GetCoreManifestPath(),
+            """
+            {
+              "schema_version": 1,
+              "active_channel": "stable",
+              "stable": {
+                "current_version": "1.14.0",
+                "pending_version": "1.14.1",
+                "versions": {
+                  "1.14.0": { "version": "1.14.0", "sha256": "aaa", "installed_at_utc": "2026-01-01T00:00:00Z" },
+                  "1.14.1": { "version": "1.14.1", "sha256": "bbb", "installed_at_utc": "2026-01-02T00:00:00Z" }
+                }
+              }
+            }
+            """,
+            ct);
+
+        Directory.CreateDirectory(Path.GetDirectoryName(_paths.GetProfilesManifestPath())!);
+        await File.WriteAllTextAsync(
+            _paths.GetProfilesManifestPath(),
+            """
+            {
+              "schema_version": 1,
+              "active_profile": "work",
+              "profiles": {}
+            }
+            """,
+            ct);
+
+        var backend = new FakeRuntimeBackend
+        {
+            StatusSnapshot = new RuntimeStatusSnapshot(RuntimeInstanceState.NotRunning, LogPath: "/tmp/run.log"),
+        };
+
+        CommandResult result = await InvokeAsync(["status"], new FakeProcessPlatform(), backend);
+
+        Assert.Equal(ExitCodes.ServiceUnavailable, result.ExitCode);
+        Assert.Contains("1.14.0 (stable)", result.Stdout);
+        Assert.Contains("1.14.1", result.Stdout);
+        Assert.Contains("work", result.Stdout);
     }
 
     [Fact]
