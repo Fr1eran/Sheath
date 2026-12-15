@@ -3,6 +3,7 @@ namespace Sheath.Core;
 internal sealed class SheathPaths
 {
     private const string DefaultSystemScopeLibDir = "/usr/local/lib/sheath";
+    private const string DefaultSystemScopeLibexecDir = "/usr/local/libexec/sheath";
     private const string DefaultSystemSystemdUnitPath = "/etc/systemd/system/sheath.service";
     private const string DefaultSystemStateDir = "/var/lib/sheath";
     private const string ServiceManifestFileName = "service-manifest.json";
@@ -13,7 +14,8 @@ internal sealed class SheathPaths
         string? systemScopeLibDir = null,
         string? systemSystemdUnitPath = null,
         string? systemDefaultStateDir = null,
-        string? userSystemdUnitPath = null
+        string? userSystemdUnitPath = null,
+        string? systemScopeLibexecDir = null
     )
     {
         DataRoot =
@@ -29,6 +31,7 @@ internal sealed class SheathPaths
                 "sheath"
             );
         SystemScopeLibDir = systemScopeLibDir ?? DefaultSystemScopeLibDir;
+        SystemScopeLibexecDir = systemScopeLibexecDir ?? DefaultSystemScopeLibexecDir;
         SystemSystemdUnitPath = systemSystemdUnitPath ?? DefaultSystemSystemdUnitPath;
         SystemDefaultStateDir = systemDefaultStateDir ?? DefaultSystemStateDir;
         UserSystemdUnitPath =
@@ -50,7 +53,8 @@ internal sealed class SheathPaths
     public string SettingsFilePath => Path.Combine(ConfigRoot, "settings.json");
 
     public string SystemScopeLibDir { get; }
-    public string SystemServiceBinaryPath => Path.Combine(SystemScopeLibDir, CoreExecutableName);
+    public string SystemScopeLibexecDir { get; }
+    public string SystemServiceBinaryPath => Path.Combine(SystemScopeLibexecDir, CoreExecutableName);
     public string SystemServiceManifestPath => Path.Combine(SystemScopeLibDir, ServiceManifestFileName);
     public string SystemSystemdUnitPath { get; }
     public string SystemDefaultStateDir { get; }

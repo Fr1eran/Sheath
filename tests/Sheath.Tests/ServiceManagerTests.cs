@@ -9,8 +9,8 @@ namespace Sheath.Tests;
 
 public sealed class ServiceManagerTests : IDisposable
 {
-    private readonly string _tempRoot;
     private readonly SheathPaths _paths;
+    private readonly string _tempRoot;
 
     public ServiceManagerTests()
     {
@@ -22,7 +22,8 @@ public sealed class ServiceManagerTests : IDisposable
             systemScopeLibDir: Path.Combine(_tempRoot, "sys-lib"),
             systemSystemdUnitPath: Path.Combine(_tempRoot, "etc-systemd", "sheath.service"),
             systemDefaultStateDir: Path.Combine(_tempRoot, "var-lib-sheath"),
-            userSystemdUnitPath: Path.Combine(_tempRoot, "user-systemd", "sheath.service")
+            userSystemdUnitPath: Path.Combine(_tempRoot, "user-systemd", "sheath.service"),
+            systemScopeLibexecDir: Path.Combine(_tempRoot, "sys-libexec")
         );
     }
 
@@ -467,7 +468,9 @@ internal sealed class FakeProcessPlatform(bool isSudo, SheathPaths? callerPaths 
     public SheathPaths ResolveCallerPaths(SheathPaths defaultPaths) =>
         callerPaths ?? defaultPaths;
 
-    public void EnsureStateDirectoryWritable(string stateDir) { }
+    public void EnsureStateDirectoryWritable(string stateDir)
+    {
+    }
 
     public Task<int> RunForegroundAsync(
         string executablePath,
@@ -484,18 +487,6 @@ internal sealed class FakeServicePlatform : IServicePlatform
     public ServiceInstallRequest? LastInstallRequest { get; private set; }
     public IReadOnlyList<string> InstallWarnings { get; set; } = [];
     public int LogsExitCode { get; set; }
-
-    public void SetInstalled(ServiceScope scope, bool installed)
-    {
-        if (installed)
-        {
-            _installed.Add(scope);
-        }
-        else
-        {
-            _installed.Remove(scope);
-        }
-    }
 
     public bool IsUnitInstalled(ServiceScope scope) => _installed.Contains(scope);
 
@@ -597,5 +588,17 @@ internal sealed class FakeServicePlatform : IServicePlatform
     {
         Calls.Add($"validate:{coreBinaryPath}");
         return Task.FromResult<IReadOnlyList<string>>([]);
+    }
+
+    public void SetInstalled(ServiceScope scope, bool installed)
+    {
+        if (installed)
+        {
+            _installed.Add(scope);
+        }
+        else
+        {
+            _installed.Remove(scope);
+        }
     }
 }

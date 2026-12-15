@@ -5,9 +5,9 @@ namespace Sheath.Tests;
 
 public sealed class ServiceManifestStoreTests : IDisposable
 {
-    private readonly string _tempRoot;
     private readonly SheathPaths _paths;
     private readonly ServiceManifestStore _store;
+    private readonly string _tempRoot;
 
     public ServiceManifestStoreTests()
     {
@@ -22,7 +22,8 @@ public sealed class ServiceManifestStoreTests : IDisposable
             systemScopeLibDir: Path.Combine(_tempRoot, "system-lib"),
             systemSystemdUnitPath: Path.Combine(_tempRoot, "etc-systemd", "sheath.service"),
             systemDefaultStateDir: Path.Combine(_tempRoot, "var-lib-sheath"),
-            userSystemdUnitPath: Path.Combine(_tempRoot, "user-systemd", "sheath.service")
+            userSystemdUnitPath: Path.Combine(_tempRoot, "user-systemd", "sheath.service"),
+            systemScopeLibexecDir: Path.Combine(_tempRoot, "system-libexec")
         );
         _store = new ServiceManifestStore(_paths);
     }
@@ -40,8 +41,9 @@ public sealed class ServiceManifestStoreTests : IDisposable
     {
         var defaultPaths = new SheathPaths();
         Assert.Equal("/usr/local/lib/sheath", defaultPaths.SystemScopeLibDir);
+        Assert.Equal("/usr/local/libexec/sheath", defaultPaths.SystemScopeLibexecDir);
         Assert.Equal(
-            Path.Combine("/usr/local/lib/sheath", SheathPaths.CoreExecutableName),
+            Path.Combine("/usr/local/libexec/sheath", SheathPaths.CoreExecutableName),
             defaultPaths.SystemServiceBinaryPath
         );
         Assert.Equal(
@@ -61,7 +63,7 @@ public sealed class ServiceManifestStoreTests : IDisposable
         );
 
         Assert.Equal(
-            Path.Combine(_paths.SystemScopeLibDir, SheathPaths.CoreExecutableName),
+            Path.Combine(_paths.SystemScopeLibexecDir, SheathPaths.CoreExecutableName),
             _paths.SystemServiceBinaryPath
         );
         Assert.Equal(
@@ -166,9 +168,12 @@ public sealed class ServiceManifestStoreTests : IDisposable
 
     [Theory]
     [InlineData("null")]
-    [InlineData("""{"schema_version": 0, "scope": "User", "core_sha256": "a", "core_binary_path": "b", "config_path": "c", "working_directory": "d"}""")]
-    [InlineData("""{"schema_version": 2, "scope": "User", "core_sha256": "a", "core_binary_path": "b", "config_path": "c", "working_directory": "d"}""")]
-    [InlineData("""{"schema_version": 1, "scope": "System", "core_sha256": "a", "core_binary_path": "b", "config_path": "c", "working_directory": "d"}""")]
+    [InlineData(
+        """{"schema_version": 0, "scope": "User", "core_sha256": "a", "core_binary_path": "b", "config_path": "c", "working_directory": "d"}""")]
+    [InlineData(
+        """{"schema_version": 2, "scope": "User", "core_sha256": "a", "core_binary_path": "b", "config_path": "c", "working_directory": "d"}""")]
+    [InlineData(
+        """{"schema_version": 1, "scope": "System", "core_sha256": "a", "core_binary_path": "b", "config_path": "c", "working_directory": "d"}""")]
     public async Task LoadAsync_InvalidSchemaVersionNullOrMismatchedScope_ThrowsInvalidDataException(
         string json
     )

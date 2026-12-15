@@ -182,7 +182,9 @@ internal sealed class ServiceManager(
         if (scope == ServiceScope.System)
         {
             TryDeleteDirectoryIfEmpty(paths.SystemScopeLibDir);
+            TryDeleteDirectoryIfEmpty(paths.SystemScopeLibexecDir);
         }
+
         return scope;
     }
 

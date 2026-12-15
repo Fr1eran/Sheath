@@ -25,15 +25,6 @@ internal sealed class RunManager(
     private const UnixFileMode StateDirMode =
         UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
 
-    public RunManager(
-        SheathPaths paths,
-        CoreManager coreManager,
-        IProcessPlatform processPlatform
-    ) : this(paths, new CoreBinaryResolver(paths), processPlatform)
-    {
-        ArgumentNullException.ThrowIfNull(coreManager);
-    }
-
     public async Task<RunResult> RunAsync(RunRequest request, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);

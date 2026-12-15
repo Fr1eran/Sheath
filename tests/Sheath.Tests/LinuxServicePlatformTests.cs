@@ -8,11 +8,11 @@ namespace Sheath.Tests;
 
 public sealed class LinuxServicePlatformTests : IDisposable
 {
-    private readonly string _tempRoot;
+    private readonly string _configFilePath;
     private readonly SheathPaths _paths;
     private readonly string _sourceBinaryPath;
-    private readonly string _configFilePath;
     private readonly string _sysusersConfPath;
+    private readonly string _tempRoot;
 
     public LinuxServicePlatformTests()
     {
@@ -25,7 +25,8 @@ public sealed class LinuxServicePlatformTests : IDisposable
             systemScopeLibDir: Path.Combine(_tempRoot, "usr-local-lib-sheath"),
             systemSystemdUnitPath: Path.Combine(_tempRoot, "etc-systemd-system", "sheath.service"),
             systemDefaultStateDir: Path.Combine(_tempRoot, "var-lib-sheath"),
-            userSystemdUnitPath: Path.Combine(_tempRoot, "user-systemd", "sheath.service")
+            userSystemdUnitPath: Path.Combine(_tempRoot, "user-systemd", "sheath.service"),
+            systemScopeLibexecDir: Path.Combine(_tempRoot, "usr-local-libexec-sheath")
         );
 
         _sourceBinaryPath = Path.Combine(_tempRoot, "src-bin", SheathPaths.CoreExecutableName);
@@ -88,9 +89,12 @@ public sealed class LinuxServicePlatformTests : IDisposable
 
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => platform.InstallAsync(request, ct));
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => platform.RemoveAsync(ServiceScope.System, ct));
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => platform.StartAsync(ServiceScope.System, TimeSpan.FromSeconds(5), noWait: true, ct));
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => platform.StopAsync(ServiceScope.System, TimeSpan.FromSeconds(5), noWait: true, force: false, ct));
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => platform.RestartAsync(ServiceScope.System, TimeSpan.FromSeconds(5), noWait: true, ct));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            platform.StartAsync(ServiceScope.System, TimeSpan.FromSeconds(5), noWait: true, ct));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            platform.StopAsync(ServiceScope.System, TimeSpan.FromSeconds(5), noWait: true, force: false, ct));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            platform.RestartAsync(ServiceScope.System, TimeSpan.FromSeconds(5), noWait: true, ct));
 
         ServiceStatusInfo status = await platform.GetStatusAsync(ServiceScope.System, ct);
         Assert.Equal("active", status.ActiveState);
@@ -119,11 +123,15 @@ public sealed class LinuxServicePlatformTests : IDisposable
 
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => platform.InstallAsync(request, ct));
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => platform.RemoveAsync(ServiceScope.User, ct));
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => platform.StartAsync(ServiceScope.User, TimeSpan.FromSeconds(5), noWait: true, ct));
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => platform.StopAsync(ServiceScope.User, TimeSpan.FromSeconds(5), noWait: true, force: false, ct));
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => platform.RestartAsync(ServiceScope.User, TimeSpan.FromSeconds(5), noWait: true, ct));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            platform.StartAsync(ServiceScope.User, TimeSpan.FromSeconds(5), noWait: true, ct));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            platform.StopAsync(ServiceScope.User, TimeSpan.FromSeconds(5), noWait: true, force: false, ct));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            platform.RestartAsync(ServiceScope.User, TimeSpan.FromSeconds(5), noWait: true, ct));
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => platform.GetStatusAsync(ServiceScope.User, ct));
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => platform.StreamLogsAsync(ServiceScope.User, follow: false, lines: 10, ct));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            platform.StreamLogsAsync(ServiceScope.User, follow: false, lines: 10, ct));
     }
 
     [Fact]
@@ -177,13 +185,17 @@ public sealed class LinuxServicePlatformTests : IDisposable
         Assert.Contains("CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE", unitText);
         Assert.Contains("NoNewPrivileges=yes", unitText);
         Assert.Contains("StateDirectory=sheath", unitText);
-        Assert.Contains($"ExecStart={_paths.SystemServiceBinaryPath} run -c {_configFilePath} -D {_paths.SystemDefaultStateDir}", unitText);
+        Assert.Contains(
+            $"ExecStart={_paths.SystemServiceBinaryPath} run -c {_configFilePath} -D {_paths.SystemDefaultStateDir}",
+            unitText);
         Assert.Contains("Restart=on-failure", unitText);
         Assert.Contains("WantedBy=multi-user.target", unitText);
 
-        Assert.Contains(runner.Calls, c => c.Program == "systemd-sysusers" && c.Args.SequenceEqual([_sysusersConfPath]));
+        Assert.Contains(runner.Calls,
+            c => c.Program == "systemd-sysusers" && c.Args.SequenceEqual([_sysusersConfPath]));
         Assert.Contains(runner.Calls, c => c.Program == "systemctl" && c.Args.SequenceEqual(["daemon-reload"]));
-        Assert.Contains(runner.Calls, c => c.Program == "systemctl" && c.Args.SequenceEqual(["enable", "sheath.service"]));
+        Assert.Contains(runner.Calls,
+            c => c.Program == "systemctl" && c.Args.SequenceEqual(["enable", "sheath.service"]));
     }
 
     [Fact]
@@ -214,12 +226,17 @@ public sealed class LinuxServicePlatformTests : IDisposable
         Assert.Contains(
             runner.Calls,
             c => c.Program == "runuser"
-                && c.Args.SequenceEqual(["-u", "sing-box", "--", "test", "-w", explicitStateDir, "-a", "-x", explicitStateDir])
+                 && c.Args.SequenceEqual([
+                     "-u", "sing-box", "--", "test", "-w", explicitStateDir, "-a", "-x", explicitStateDir
+                 ])
         );
         Assert.Contains(
             runner.Calls,
             c => c.Program == "runuser"
-                && c.Args.SequenceEqual(["-u", "sing-box", "--", _paths.SystemServiceBinaryPath, "check", "-C", Path.Combine(_tempRoot, "conf-dir"), "-D", explicitStateDir])
+                 && c.Args.SequenceEqual([
+                     "-u", "sing-box", "--", _paths.SystemServiceBinaryPath, "check", "-C",
+                     Path.Combine(_tempRoot, "conf-dir"), "-D", explicitStateDir
+                 ])
         );
 
         string unitText = File.ReadAllText(_paths.SystemSystemdUnitPath);
@@ -259,7 +276,7 @@ public sealed class LinuxServicePlatformTests : IDisposable
         Assert.Contains(
             runner.Calls,
             c => c.Program == "restorecon"
-                && c.Args.SequenceEqual(["-F", _paths.SystemServiceBinaryPath, _paths.SystemSystemdUnitPath])
+                 && c.Args.SequenceEqual(["-F", _paths.SystemServiceBinaryPath, _paths.SystemSystemdUnitPath])
         );
     }
 
@@ -295,9 +312,12 @@ public sealed class LinuxServicePlatformTests : IDisposable
         Assert.Contains("WantedBy=default.target", unitText);
         Assert.DoesNotContain("User=sing-box", unitText);
 
-        Assert.Contains(runner.Calls, c => c.Program == "systemctl" && c.Args.SequenceEqual(["--user", "daemon-reload"]));
-        Assert.Contains(runner.Calls, c => c.Program == "systemctl" && c.Args.SequenceEqual(["--user", "enable", "sheath.service"]));
-        Assert.Contains(runner.Calls, c => c.Program == "loginctl" && c.Args.SequenceEqual(["show-user", "arch", "-p", "Linger"]));
+        Assert.Contains(runner.Calls,
+            c => c.Program == "systemctl" && c.Args.SequenceEqual(["--user", "daemon-reload"]));
+        Assert.Contains(runner.Calls,
+            c => c.Program == "systemctl" && c.Args.SequenceEqual(["--user", "enable", "sheath.service"]));
+        Assert.Contains(runner.Calls,
+            c => c.Program == "loginctl" && c.Args.SequenceEqual(["show-user", "arch", "-p", "Linger"]));
 
         Assert.Single(outcome.Warnings);
         Assert.Contains("Linger=no", outcome.Warnings[0]);
@@ -355,8 +375,10 @@ public sealed class LinuxServicePlatformTests : IDisposable
 
         await platform.StopAsync(ServiceScope.System, TimeSpan.FromSeconds(5), noWait: false, force: true, ct);
 
-        Assert.Contains(runner.Calls, c => c.Program == "systemctl" && c.Args.SequenceEqual(["kill", "--signal=SIGKILL", "sheath.service"]));
-        Assert.Contains(runner.Calls, c => c.Program == "systemctl" && c.Args.SequenceEqual(["stop", "sheath.service"]));
+        Assert.Contains(runner.Calls,
+            c => c.Program == "systemctl" && c.Args.SequenceEqual(["kill", "--signal=SIGKILL", "sheath.service"]));
+        Assert.Contains(runner.Calls,
+            c => c.Program == "systemctl" && c.Args.SequenceEqual(["stop", "sheath.service"]));
     }
 
     [Fact]
@@ -398,7 +420,8 @@ public sealed class LinuxServicePlatformTests : IDisposable
         int userExit = await platform.StreamLogsAsync(ServiceScope.User, follow: true, lines: 25, ct);
         Assert.Equal(0, userExit);
         Assert.Equal("journalctl", procPlatform.LastForegroundExecutable);
-        Assert.Equal(["--user", "-u", "sheath.service", "-n", "25", "-f", "--no-pager"], procPlatform.LastForegroundArgs);
+        Assert.Equal(["--user", "-u", "sheath.service", "-n", "25", "-f", "--no-pager"],
+            procPlatform.LastForegroundArgs);
     }
 
     [Fact]
@@ -417,8 +440,10 @@ public sealed class LinuxServicePlatformTests : IDisposable
 
         Assert.False(File.Exists(_paths.SystemSystemdUnitPath));
         Assert.False(File.Exists(_paths.SystemServiceBinaryPath));
-        Assert.Contains(runner.Calls, c => c.Program == "systemctl" && c.Args.SequenceEqual(["stop", "sheath.service"]));
-        Assert.Contains(runner.Calls, c => c.Program == "systemctl" && c.Args.SequenceEqual(["disable", "sheath.service"]));
+        Assert.Contains(runner.Calls,
+            c => c.Program == "systemctl" && c.Args.SequenceEqual(["stop", "sheath.service"]));
+        Assert.Contains(runner.Calls,
+            c => c.Program == "systemctl" && c.Args.SequenceEqual(["disable", "sheath.service"]));
         Assert.Contains(runner.Calls, c => c.Program == "systemctl" && c.Args.SequenceEqual(["daemon-reload"]));
     }
 

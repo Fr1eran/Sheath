@@ -74,7 +74,7 @@ internal sealed class SheathRuntime
     public RunManager CreateRunManager() =>
         new(
             Paths,
-            CreateCoreManager(),
+            new CoreBinaryResolver(Paths, CoreLocator),
             ProcessPlatform);
 
     public ServiceManager CreateServiceManager() =>

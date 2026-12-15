@@ -1,14 +1,13 @@
 using System.CommandLine;
 using Sheath.Cli;
 using Sheath.Core;
-using Sheath.Platform;
 
 namespace Sheath.Tests;
 
 public sealed class ServiceCommandTests : IDisposable
 {
-    private readonly string _tempRoot;
     private readonly SheathPaths _paths;
+    private readonly string _tempRoot;
 
     public ServiceCommandTests()
     {
@@ -20,7 +19,8 @@ public sealed class ServiceCommandTests : IDisposable
             systemScopeLibDir: Path.Combine(_tempRoot, "sys-lib"),
             systemSystemdUnitPath: Path.Combine(_tempRoot, "etc-systemd", "sheath.service"),
             systemDefaultStateDir: Path.Combine(_tempRoot, "var-lib-sheath"),
-            userSystemdUnitPath: Path.Combine(_tempRoot, "user-systemd", "sheath.service")
+            userSystemdUnitPath: Path.Combine(_tempRoot, "user-systemd", "sheath.service"),
+            systemScopeLibexecDir: Path.Combine(_tempRoot, "sys-libexec")
         );
     }
 
