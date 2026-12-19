@@ -1,10 +1,6 @@
 using System.CommandLine;
-using System.Runtime.CompilerServices;
 using Sheath.Cli;
 using Sheath.Core;
-using Sheath.Platform;
-
-[assembly: DisableRuntimeMarshalling]
 
 namespace Sheath;
 
@@ -27,8 +23,7 @@ internal static class Program
             args,
             runtime.Output,
             invocationConfig,
-            ct,
-            runtime.ProcessPlatform);
+            ct);
     }
 
     internal static async Task<int> InvokeAsync(
@@ -36,11 +31,9 @@ internal static class Program
         string[] args,
         CliOutput output,
         InvocationConfiguration? invocationConfig = null,
-        CancellationToken ct = default,
-        IProcessPlatform? processPlatform = null)
+        CancellationToken ct = default)
     {
         var parseResult = rootCommand.Parse(args);
-        _ = processPlatform;
 
         InvocationConfiguration effectiveConfig = invocationConfig is null
             ? new InvocationConfiguration { EnableDefaultExceptionHandler = false }
@@ -72,7 +65,7 @@ internal static class Program
             output.WriteError(ex.Message);
             return ExitCodes.PermissionDenied;
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
             output.WriteWarning("Operation cancelled.");
             return ExitCodes.GeneralError;
@@ -83,15 +76,6 @@ internal static class Program
             return ExitCodes.GeneralError;
         }
     }
-
-    internal static RootCommand BuildRootCommand() =>
-        BuildRootCommand(new SheathRuntime(), out _);
-
-    internal static RootCommand BuildRootCommand(
-        CliOutput output,
-        SheathPaths paths,
-        out Option<bool> yesOption) =>
-        BuildRootCommand(new SheathRuntime(paths, output), out yesOption);
 
     internal static RootCommand BuildRootCommand(
         SheathRuntime runtime,
@@ -109,7 +93,7 @@ internal static class Program
             yesOption,
             CoreCommand.Build(runtime, yesOption),
             ServiceCommand.Build(runtime, yesOption),
-            RunCommand.Build(runtime, yesOption),
+            RunCommand.Build(runtime),
         };
 
         rootCommand.SetAction(async (_, ct) =>

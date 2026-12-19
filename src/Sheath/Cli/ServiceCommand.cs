@@ -15,9 +15,21 @@ internal static class ServiceCommand
         {
             BuildInstallCommand(runtime),
             BuildRemoveCommand(runtime, yesOption),
-            BuildStartCommand(runtime),
+            BuildControlCommand(
+                runtime,
+                name: "start",
+                description: "Validate bound config and start the sheath service",
+                execute: static (manager, timeout, noWait, ct) => manager.StartAsync(timeout, noWait, ct),
+                triggeredMessage: "Triggered start for system service.",
+                completedMessage: "Started system service."),
             BuildStopCommand(runtime),
-            BuildRestartCommand(runtime),
+            BuildControlCommand(
+                runtime,
+                name: "restart",
+                description: "Validate bound config and restart the sheath service",
+                execute: static (manager, timeout, noWait, ct) => manager.RestartAsync(timeout, noWait, ct),
+                triggeredMessage: "Triggered restart for system service.",
+                completedMessage: "Restarted system service."),
             BuildStatusCommand(runtime),
             BuildLogsCommand(runtime),
         };
@@ -27,18 +39,9 @@ internal static class ServiceCommand
 
     private static Command BuildInstallCommand(SheathRuntime runtime)
     {
-        var configFileOption = new Option<string?>("-c", "--config")
-        {
-            Description = "Path to a hand-written sing-box configuration file"
-        };
-        var configDirOption = new Option<string?>("-C", "--config-directory")
-        {
-            Description = "Path to a hand-written sing-box configuration directory"
-        };
-        var workingDirOption = new Option<string?>("-D", "--directory")
-        {
-            Description = "Working directory for sing-box"
-        };
+        var configFileOption = RunCommand.CreateNonEmptyOption("-c", "--config", "Path to a hand-written sing-box configuration file");
+        var configDirOption = RunCommand.CreateNonEmptyOption("-C", "--config-directory", "Path to a hand-written sing-box configuration directory");
+        var workingDirOption = RunCommand.CreateNonEmptyOption("-D", "--directory", "Working directory for sing-box");
         var noEnableOption = new Option<bool>("--no-enable")
         {
             Description = "Do not enable automatic startup at boot"
@@ -52,11 +55,13 @@ internal static class ServiceCommand
             noEnableOption,
         };
 
+        RunCommand.AddConfigSelectionValidator(command, configFileOption, configDirOption);
+
         command.SetAction(async (parseResult, ct) =>
         {
-            string? configFile = CliParsing.GetOptionalNonEmptyOption(parseResult, configFileOption);
-            string? configDir = CliParsing.GetOptionalNonEmptyOption(parseResult, configDirOption);
-            string? workingDir = CliParsing.GetOptionalNonEmptyOption(parseResult, workingDirOption);
+            string? configFile = parseResult.GetValue(configFileOption)?.Trim();
+            string? configDir = parseResult.GetValue(configDirOption)?.Trim();
+            string? workingDir = parseResult.GetValue(workingDirOption)?.Trim();
             bool noEnable = parseResult.GetValue(noEnableOption);
 
             ServiceManager manager = runtime.CreateServiceManager();
@@ -120,12 +125,18 @@ internal static class ServiceCommand
         return command;
     }
 
-    private static Command BuildStartCommand(SheathRuntime runtime)
+    private static Command BuildControlCommand(
+        SheathRuntime runtime,
+        string name,
+        string description,
+        Func<ServiceManager, TimeSpan, bool, CancellationToken, Task<CoreDriftInfo?>> execute,
+        string triggeredMessage,
+        string completedMessage)
     {
         var noWaitOption = CreateNoWaitOption();
         Option<int> timeoutOption = CreateTimeoutOption();
 
-        var command = new Command("start", "Validate bound config and start the sheath service")
+        var command = new Command(name, description)
         {
             noWaitOption,
             timeoutOption,
@@ -134,21 +145,17 @@ internal static class ServiceCommand
         command.SetAction(async (parseResult, ct) =>
         {
             bool noWait = parseResult.GetValue(noWaitOption);
-            TimeSpan timeout = ParseTimeout(parseResult.GetValue(timeoutOption));
+            TimeSpan timeout = TimeSpan.FromSeconds(parseResult.GetValue(timeoutOption));
 
             ServiceManager manager = runtime.CreateServiceManager();
-            ServiceControlResult result = await manager.StartAsync(timeout, noWait, ct);
+            CoreDriftInfo? drift = await execute(manager, timeout, noWait, ct);
 
-            if (result.Drift is not null)
+            if (drift is not null)
             {
-                runtime.Output.WriteWarning(result.Drift.WarningMessage);
+                runtime.Output.WriteWarning(drift.WarningMessage);
             }
 
-            runtime.Output.WriteSuccess(
-                noWait
-                    ? "Triggered start for system service."
-                    : "Started system service."
-            );
+            runtime.Output.WriteSuccess(noWait ? triggeredMessage : completedMessage);
             return ExitCodes.Success;
         });
 
@@ -174,7 +181,7 @@ internal static class ServiceCommand
         command.SetAction(async (parseResult, ct) =>
         {
             bool noWait = parseResult.GetValue(noWaitOption);
-            TimeSpan timeout = ParseTimeout(parseResult.GetValue(timeoutOption));
+            TimeSpan timeout = TimeSpan.FromSeconds(parseResult.GetValue(timeoutOption));
             bool force = parseResult.GetValue(forceOption);
 
             ServiceManager manager = runtime.CreateServiceManager();
@@ -184,41 +191,6 @@ internal static class ServiceCommand
                 noWait
                     ? "Triggered stop for system service."
                     : "Stopped system service."
-            );
-            return ExitCodes.Success;
-        });
-
-        return command;
-    }
-
-    private static Command BuildRestartCommand(SheathRuntime runtime)
-    {
-        var noWaitOption = CreateNoWaitOption();
-        Option<int> timeoutOption = CreateTimeoutOption();
-
-        var command = new Command("restart", "Validate bound config and restart the sheath service")
-        {
-            noWaitOption,
-            timeoutOption,
-        };
-
-        command.SetAction(async (parseResult, ct) =>
-        {
-            bool noWait = parseResult.GetValue(noWaitOption);
-            TimeSpan timeout = ParseTimeout(parseResult.GetValue(timeoutOption));
-
-            ServiceManager manager = runtime.CreateServiceManager();
-            ServiceControlResult result = await manager.RestartAsync(timeout, noWait, ct);
-
-            if (result.Drift is not null)
-            {
-                runtime.Output.WriteWarning(result.Drift.WarningMessage);
-            }
-
-            runtime.Output.WriteSuccess(
-                noWait
-                    ? "Triggered restart for system service."
-                    : "Restarted system service."
             );
             return ExitCodes.Success;
         });
@@ -245,7 +217,7 @@ internal static class ServiceCommand
             ServiceManager manager = runtime.CreateServiceManager();
             ServiceStatusResult result = await manager.GetStatusAsync(ct);
             string pidText = result.Status.MainPid?.ToString(CultureInfo.InvariantCulture) ?? "-";
-            string restartsText = result.Status.RestartCount.ToString(CultureInfo.InvariantCulture);
+            string? restartsText = result.Status.RestartCount?.ToString(CultureInfo.InvariantCulture);
             string sinceText = string.IsNullOrWhiteSpace(result.Status.ActiveEnterTimestamp)
                 ? "-"
                 : result.Status.ActiveEnterTimestamp;
@@ -276,23 +248,26 @@ internal static class ServiceCommand
                     coreChildren.Add(new CliTreeNode("Drift", "detected", driftChildren));
                 }
 
+                var runtimeChildren = new List<CliTreeNode>
+                {
+                    new("LoadState", result.Status.LoadState),
+                    new("ActiveState", result.Status.ActiveState),
+                    new("SubState", result.Status.SubState),
+                    new("UnitFileState", result.Status.UnitFileState),
+                    new("PID", pidText),
+                };
+                if (restartsText is not null)
+                {
+                    runtimeChildren.Add(new CliTreeNode("Restarts", restartsText));
+                }
+
+                runtimeChildren.Add(new CliTreeNode("ActiveSince", sinceText));
+
                 var root = new CliTreeNode(
                     "sheath.service (system)",
                     Children:
                     [
-                        new CliTreeNode(
-                            "Runtime",
-                            Children:
-                            [
-                                new CliTreeNode("LoadState", result.Status.LoadState),
-                                new CliTreeNode("ActiveState", result.Status.ActiveState),
-                                new CliTreeNode("SubState", result.Status.SubState),
-                                new CliTreeNode("UnitFileState", result.Status.UnitFileState),
-                                new CliTreeNode("PID", pidText),
-                                new CliTreeNode("Restarts", restartsText),
-                                new CliTreeNode("ActiveSince", sinceText),
-                            ]
-                        ),
+                        new CliTreeNode("Runtime", Children: runtimeChildren),
                         new CliTreeNode("Core", Children: coreChildren),
                         new CliTreeNode(
                             "Config",
@@ -314,24 +289,28 @@ internal static class ServiceCommand
             }
             else
             {
-                IReadOnlyList<(string Key, string Value)> rows =
-                [
+                var rows = new List<(string Key, string Value)>
+                {
                     ("State", $"{result.Status.ActiveState} ({result.Status.SubState})"),
                     ("Enabled", result.Status.UnitFileState),
                     ("PID", pidText),
-                    ("Restarts", restartsText),
-                    ("Since", sinceText),
-                    ("Core", coreText),
-                    ("Config", result.Manifest.ConfigPath),
-                ];
+                };
+                if (restartsText is not null)
+                {
+                    rows.Add(("Restarts", restartsText));
+                }
+
+                rows.Add(("Since", sinceText));
+                rows.Add(("Core", coreText));
+                rows.Add(("Config", result.Manifest.ConfigPath));
 
                 runtime.Output.WriteKeyValuePanel("Service Status (system)", rows);
             }
 
-            if (result.Status.RestartCount > 0)
+            if (result.Status.RestartCount is int restartCount && restartCount > 0)
             {
                 runtime.Output.WriteWarning(
-                    $"Service has restarted {result.Status.RestartCount} time(s); run 'sheath service logs' to inspect crash details."
+                    $"Service has restarted {restartCount} time(s); run 'sheath service logs' to inspect crash details."
                 );
             }
 
@@ -357,6 +336,13 @@ internal static class ServiceCommand
             Description = "Number of recent log lines to show",
             DefaultValueFactory = static _ => DefaultLogLines
         };
+        linesOption.Validators.Add(result =>
+        {
+            if (result.GetValue(linesOption) <= 0)
+            {
+                result.AddError("Line count must be greater than 0.");
+            }
+        });
 
         var command = new Command("logs", "Show or follow sheath service logs")
         {
@@ -368,13 +354,6 @@ internal static class ServiceCommand
         {
             bool follow = parseResult.GetValue(followOption);
             int lines = parseResult.GetValue(linesOption);
-            if (lines <= 0)
-            {
-                throw new CliCommandException(
-                    ExitCodes.InvalidArguments,
-                    "Line count must be greater than 0."
-                );
-            }
 
             ServiceManager manager = runtime.CreateServiceManager();
             return await manager.StreamLogsAsync(follow, lines, ct);
@@ -389,23 +368,20 @@ internal static class ServiceCommand
             Description = "Do not wait for service state transition to complete"
         };
 
-    private static Option<int> CreateTimeoutOption() =>
-        new("--timeout")
+    private static Option<int> CreateTimeoutOption()
+    {
+        var option = new Option<int>("--timeout")
         {
             Description = "Timeout in seconds to wait for service state transition",
             DefaultValueFactory = static _ => DefaultTimeoutSeconds
         };
-
-    private static TimeSpan ParseTimeout(int timeoutSeconds)
-    {
-        if (timeoutSeconds <= 0)
+        option.Validators.Add(result =>
         {
-            throw new CliCommandException(
-                ExitCodes.InvalidArguments,
-                "Timeout must be greater than 0 seconds."
-            );
-        }
-
-        return TimeSpan.FromSeconds(timeoutSeconds);
+            if (result.GetValue(option) <= 0)
+            {
+                result.AddError("Timeout must be greater than 0 seconds.");
+            }
+        });
+        return option;
     }
 }

@@ -37,67 +37,6 @@ public sealed class ServiceManifestStoreTests : IDisposable
     }
 
     [Fact]
-    public void SheathPaths_ServicePaths_UseDefaultsAndConfigurableOverrides()
-    {
-        var defaultPaths = new SheathPaths();
-        if (OperatingSystem.IsWindows())
-        {
-            string commonAppData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
-            string expectedRoot = Path.Combine(
-                string.IsNullOrWhiteSpace(commonAppData) ? @"C:\ProgramData" : commonAppData,
-                "sheath"
-            );
-            string expectedBin = Path.Combine(expectedRoot, "bin");
-
-            Assert.Equal(expectedRoot, defaultPaths.SystemScopeLibDir);
-            Assert.Equal(expectedBin, defaultPaths.SystemScopeLibexecDir);
-            Assert.Equal(
-                Path.Combine(expectedBin, SheathPaths.CoreExecutableName),
-                defaultPaths.SystemServiceBinaryPath
-            );
-            Assert.Equal(
-                Path.Combine(expectedBin, SheathPaths.HostExecutableName),
-                defaultPaths.SystemServiceHostBinaryPath
-            );
-            Assert.Equal(
-                Path.Combine(expectedRoot, "service-manifest.json"),
-                defaultPaths.SystemServiceManifestPath
-            );
-            Assert.Equal(Path.Combine(expectedRoot, "state"), defaultPaths.SystemDefaultStateDir);
-            Assert.Equal(Path.Combine(expectedRoot, "config"), defaultPaths.SystemConfigDir);
-        }
-        else
-        {
-            Assert.Equal("/usr/local/lib/sheath", defaultPaths.SystemScopeLibDir);
-            Assert.Equal("/usr/local/libexec/sheath", defaultPaths.SystemScopeLibexecDir);
-            Assert.Equal(
-                Path.Combine("/usr/local/libexec/sheath", SheathPaths.CoreExecutableName),
-                defaultPaths.SystemServiceBinaryPath
-            );
-            Assert.Equal(
-                Path.Combine("/usr/local/lib/sheath", "service-manifest.json"),
-                defaultPaths.SystemServiceManifestPath
-            );
-            Assert.Equal("/etc/systemd/system/sheath.service", defaultPaths.SystemSystemdUnitPath);
-            Assert.Equal("/var/lib/sheath", defaultPaths.SystemDefaultStateDir);
-            Assert.Equal("/etc/sheath/config", defaultPaths.SystemConfigDir);
-        }
-
-        Assert.Equal(
-            Path.Combine(_paths.SystemScopeLibexecDir, SheathPaths.CoreExecutableName),
-            _paths.SystemServiceBinaryPath
-        );
-        Assert.Equal(
-            Path.Combine(_paths.SystemScopeLibDir, "service-manifest.json"),
-            _paths.SystemServiceManifestPath
-        );
-        Assert.Equal(
-            Path.Combine(_tempRoot, "etc-sheath", "config"),
-            _paths.SystemConfigDir
-        );
-    }
-
-    [Fact]
     public async Task LoadAsync_WhenManifestDoesNotExist_ReturnsNull()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

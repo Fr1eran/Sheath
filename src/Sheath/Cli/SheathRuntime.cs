@@ -15,22 +15,20 @@ internal sealed class SheathRuntime
         Func<HttpClient>? gitHubHttpClientFactory = null,
         Func<string?>? tokenResolver = null,
         CoreLocator? coreLocator = null,
-        Func<Stream>? rawOutputStreamFactory = null,
         IProcessPlatform? processPlatform = null,
         IServicePlatform? servicePlatform = null)
     {
         Paths = paths ?? new SheathPaths();
         Output = output ?? new CliOutput();
         ProcessRunner = processRunner ?? new ProcessRunner();
-        GitHubHttpClientFactory = gitHubHttpClientFactory ?? GitHubReleaseClient.CreateHttpClient;
+        GitHubHttpClientFactory = gitHubHttpClientFactory;
         TokenResolver = tokenResolver ?? (() => GitHubReleaseClient.ResolveGitHubToken());
         CoreLocator = coreLocator ?? new CoreLocator(Paths);
-        RawOutputStreamFactory = rawOutputStreamFactory;
         ProcessPlatform = processPlatform ?? (OperatingSystem.IsWindows()
             ? new WindowsProcessPlatform()
             : new LinuxProcessPlatform());
         ServicePlatform = servicePlatform ?? (OperatingSystem.IsWindows()
-            ? new WindowsServicePlatform()
+            ? new WindowsServicePlatform(Paths)
             : new LinuxServicePlatform(Paths, ProcessRunner, ProcessPlatform));
 
         SettingsStore = new SettingsStore(Paths);
@@ -44,13 +42,11 @@ internal sealed class SheathRuntime
 
     public IProcessRunner ProcessRunner { get; }
 
-    public Func<HttpClient> GitHubHttpClientFactory { get; }
+    public Func<HttpClient>? GitHubHttpClientFactory { get; }
 
     public Func<string?> TokenResolver { get; }
 
     public CoreLocator CoreLocator { get; }
-
-    public Func<Stream>? RawOutputStreamFactory { get; }
 
     public IProcessPlatform ProcessPlatform { get; }
 
@@ -73,8 +69,8 @@ internal sealed class SheathRuntime
     public RunManager CreateRunManager() =>
         new(
             Paths,
-            new CoreBinaryResolver(Paths, CoreLocator),
-            ProcessPlatform);
+            ProcessPlatform,
+            CoreLocator);
 
     public ServiceManager CreateServiceManager() =>
         new(

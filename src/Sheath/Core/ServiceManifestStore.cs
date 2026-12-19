@@ -26,7 +26,7 @@ internal sealed class ServiceManifestStore(SheathPaths paths)
             return null;
         }
 
-        await using var stream = File.OpenRead(manifestPath);
+        await using var stream = StoreHelper.OpenReadAsync(manifestPath);
         ServiceManifestDto manifest =
             await JsonSerializer.DeserializeAsync(
                 stream,
@@ -44,18 +44,8 @@ internal sealed class ServiceManifestStore(SheathPaths paths)
         return manifest;
     }
 
-    public Task SaveAsync(ServiceManifestDto manifest, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(manifest);
-
-        if (manifest.SchemaVersion != SheathJsonContext.SupportedSchemaVersion)
-        {
-            throw new InvalidDataException(
-                $"Unsupported service manifest schema version {manifest.SchemaVersion}. Expected {SheathJsonContext.SupportedSchemaVersion}."
-            );
-        }
-
-        return StoreHelper.SaveJsonAsync(
+    public Task SaveAsync(ServiceManifestDto manifest, CancellationToken ct = default) =>
+        StoreHelper.SaveJsonAsync(
             paths.SystemServiceManifestPath,
             manifest,
             SheathJsonContext.Default.ServiceManifestDto,
@@ -63,7 +53,6 @@ internal sealed class ServiceManifestStore(SheathPaths paths)
             SystemLibDirectoryMode,
             ct
         );
-    }
 
     public void Delete()
     {

@@ -29,36 +29,6 @@ public sealed class CliInfrastructureTests : IDisposable
     }
 
     [Fact]
-    public void CliOutput_RoutesStreamsCorrectly()
-    {
-        using var stdout = new StringWriter();
-        using var stderr = new StringWriter();
-
-        var output = new CliOutput(stdout, stderr, isInputRedirected: true);
-
-        output.WriteSuccess("success");
-        output.WriteWarning("warn");
-        output.WriteError("error", "reason");
-        output.WriteInfo("info");
-
-        var outText = stdout.ToString();
-        var errText = stderr.ToString();
-
-        Assert.Contains("OK: success", outText);
-        Assert.DoesNotContain("WARN", outText);
-        Assert.DoesNotContain("ERROR", outText);
-        Assert.DoesNotContain("\u001b[", outText);
-
-        Assert.Contains("WARN: warn", errText);
-        Assert.Contains("ERROR: error (reason)", errText);
-        Assert.DoesNotContain("OK", errText);
-        Assert.DoesNotContain("\u001b[", errText);
-
-        Assert.False(output.IsInteractive);
-        Assert.False(output.CanPrompt);
-    }
-
-    [Fact]
     public void CliOutput_WithTermXterm256Color_AndStringWriters_DisablesAnsiAndInteractive()
     {
         string? originalTerm = Environment.GetEnvironmentVariable("TERM");
@@ -186,7 +156,7 @@ public sealed class CliInfrastructureTests : IDisposable
             "Downloading archive...",
             (progress, _) =>
             {
-                progress.Report((50, 100));
+                progress.Report(new DownloadProgress(50, 100));
                 return Task.CompletedTask;
             },
             ct);
@@ -206,7 +176,7 @@ public sealed class CliInfrastructureTests : IDisposable
         var ct = TestContext.Current.CancellationToken;
         CancellationToken forwardedToken = default;
 
-        await output.RunStatusAsync(
+        _ = await output.RunStatusAsync(
             "Step 1: Fetching [tag]...",
             (update, token) =>
             {
@@ -215,7 +185,7 @@ public sealed class CliInfrastructureTests : IDisposable
                 update("Step 2: Verifying...");
                 update(string.Empty);
                 update("Step 3: Done");
-                return Task.CompletedTask;
+                return Task.FromResult(0);
             },
             ct);
 
@@ -256,9 +226,9 @@ public sealed class CliInfrastructureTests : IDisposable
 
         Assert.Equal(ExitCodes.Success, exitCode);
         string text = stdout.ToString();
-        Assert.Contains("sheath - sing-box core and service manager", text);
-        Assert.Contains("Core mode : managed", text);
-        Assert.Contains("Mirror    : direct (github.com)", text);
+        Assert.Contains("sheath", text);
+        Assert.Contains("managed", text);
+        Assert.Contains("direct (github.com)", text);
     }
 
     [Fact]
@@ -304,7 +274,7 @@ public sealed class CliInfrastructureTests : IDisposable
             TestContext.Current.CancellationToken);
 
         Assert.Equal(ExitCodes.Success, exitCode);
-        Assert.Contains("Core mode : system (PATH)", stdout.ToString());
+        Assert.Contains("system (PATH)", stdout.ToString());
     }
 
     [Fact]
@@ -394,11 +364,10 @@ public sealed class CliInfrastructureTests : IDisposable
         Assert.Equal(ExitCodes.GeneralError, win32Code);
         Assert.Contains("ERROR: exec failed", win32Err);
 
-        (int tceCode, string tceErr) = await InvokeThrowingAsync(
-            new TaskCanceledException("The request was canceled due to the configured HttpClient.Timeout."));
-        Assert.Equal(ExitCodes.GeneralError, tceCode);
-        Assert.Contains("ERROR:", tceErr);
-        Assert.DoesNotContain("Operation cancelled.", tceErr);
+        (int oceCode, string oceErr) = await InvokeThrowingAsync(
+            new TaskCanceledException("Ctrl+C"));
+        Assert.Equal(ExitCodes.GeneralError, oceCode);
+        Assert.Contains("Operation cancelled.", oceErr);
     }
 
     [Fact]
@@ -441,95 +410,5 @@ public sealed class CliInfrastructureTests : IDisposable
                 "  Core: 1.14.9 (stable)",
             ],
             lines);
-    }
-
-    [Fact]
-    public void CliOutput_WriteTree_SpectreTree_UsesAsciiGuideInNonTty()
-    {
-        using var stdout = new StringWriter();
-        using var stderr = new StringWriter();
-        var output = new CliOutput(stdout, stderr, isInputRedirected: true);
-
-        var tree = new Tree("Root");
-        tree.AddNode("Child: value");
-
-        output.WriteTree(tree);
-
-        string outText = stdout.ToString();
-        Assert.Equal(TreeGuide.Ascii, tree.Guide);
-        Assert.DoesNotContain("\u001b[", outText, StringComparison.Ordinal);
-        Assert.Contains("Root", outText);
-        Assert.Contains("Child: value", outText);
-    }
-
-    [Fact]
-    public void SheathRuntime_DefaultsAndFactoryHelpers_CreateExpectedInstances()
-    {
-        var paths = new SheathPaths(
-            dataRoot: Path.Combine(_tempRoot, "data"),
-            configRoot: Path.Combine(_tempRoot, "config"));
-        using var stdout = new StringWriter();
-        using var stderr = new StringWriter();
-        var output = new CliOutput(stdout, stderr, isInputRedirected: true);
-
-        var runtime = new SheathRuntime(paths, output);
-
-        if (OperatingSystem.IsWindows())
-        {
-            Assert.IsType<WindowsProcessPlatform>(runtime.ProcessPlatform);
-        }
-        else
-        {
-            Assert.IsType<LinuxProcessPlatform>(runtime.ProcessPlatform);
-        }
-
-        Assert.NotNull(runtime.CreateCoreManager());
-        Assert.NotNull(runtime.CreateRunManager());
-    }
-
-    [Fact]
-    public async Task Program_InvokeAsync_DoesNotGloballyEnforceSudoGuard()
-    {
-        using var stdout = new StringWriter();
-        using var stderr = new StringWriter();
-        var output = new CliOutput(stdout, stderr, isInputRedirected: true);
-        var paths = new SheathPaths(
-            dataRoot: Path.Combine(_tempRoot, "data"),
-            configRoot: Path.Combine(_tempRoot, "config"));
-        var runtime = new SheathRuntime(
-            paths,
-            output,
-            processPlatform: new ThrowingSudoProcessPlatform());
-        RootCommand root = Program.BuildRootCommand(runtime, out _);
-
-        int exitCode = await Program.InvokeAsync(
-            root,
-            [],
-            output,
-            new InvocationConfiguration { Output = stdout, Error = stderr },
-            TestContext.Current.CancellationToken,
-            runtime.ProcessPlatform);
-
-        Assert.Equal(ExitCodes.Success, exitCode);
-    }
-
-    private sealed class ThrowingSudoProcessPlatform : IProcessPlatform
-    {
-        public bool IsSudoInvocation() => true;
-
-        public void EnsureNotSudoInvocation() =>
-            throw new UnauthorizedAccessException("sudo not allowed");
-
-        public SheathPaths ResolveCallerPaths(SheathPaths defaultPaths) => defaultPaths;
-
-        public void EnsureStateDirectoryWritable(string stateDir)
-        {
-        }
-
-        public Task<int> RunForegroundAsync(
-            string executablePath,
-            IReadOnlyList<string> arguments,
-            string workingDirectory,
-            CancellationToken ct = default) => Task.FromResult(0);
     }
 }

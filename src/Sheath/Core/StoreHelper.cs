@@ -1,10 +1,36 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
+using Sheath.Cli;
 
 namespace Sheath.Core;
 
 internal static class StoreHelper
 {
+    internal static FileStream OpenReadAsync(string path) =>
+        new(
+            path,
+            new FileStreamOptions
+            {
+                Mode = FileMode.Open,
+                Access = FileAccess.Read,
+                Share = FileShare.Read,
+                Options = FileOptions.Asynchronous | FileOptions.SequentialScan,
+            }
+        );
+
+    internal static FileStream OpenCreateAsync(string path) =>
+        new(
+            path,
+            new FileStreamOptions
+            {
+                Mode = FileMode.Create,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+                Options = FileOptions.Asynchronous | FileOptions.SequentialScan,
+            }
+        );
+
     public static async Task WriteAsync(
         string destinationPath,
         Func<string, CancellationToken, Task> writeTempAsync,
@@ -27,7 +53,7 @@ internal static class StoreHelper
         }
     }
 
-    public static void Write(
+    private static void Write(
         string destinationPath,
         Action<string> writeTemp,
         UnixFileMode? fileUnixMode = null,
@@ -74,6 +100,7 @@ internal static class StoreHelper
 
             await using var stream = new FileStream(tempPath, streamOptions);
             await JsonSerializer.SerializeAsync(stream, value, typeInfo, token);
+            await stream.FlushAsync(token);
             stream.Flush(true);
         },
         fileUnixMode,
@@ -93,6 +120,103 @@ internal static class StoreHelper
             fileUnixMode,
             directoryUnixMode
         );
+
+    internal static string MirrorConfig(
+        string sourcePath,
+        string targetDir,
+        bool isConfigDirectory,
+        UnixFileMode? fileMode = null,
+        UnixFileMode? dirMode = null
+    )
+    {
+        string fullSource = Path.GetFullPath(sourcePath);
+        string fullTargetDir = Path.GetFullPath(targetDir);
+
+        if (!isConfigDirectory && !File.Exists(fullSource))
+        {
+            throw new CliCommandException(
+                ExitCodes.GeneralError,
+                $"Configuration file not found: {sourcePath}"
+            );
+        }
+
+        if (isConfigDirectory && !Directory.Exists(fullSource))
+        {
+            throw new CliCommandException(
+                ExitCodes.GeneralError,
+                $"Configuration directory not found: {sourcePath}"
+            );
+        }
+
+        // Stage into a sibling temp directory first so re-installing from an existing
+        // mirrored path under targetDir never deletes the source before copying.
+        string stagingDir = $"{fullTargetDir}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            if (Path.GetDirectoryName(fullTargetDir) is { } parentDir && !Directory.Exists(parentDir))
+            {
+                EnsureDirectory(parentDir, dirMode);
+            }
+
+            EnsureDirectory(stagingDir, dirMode);
+
+            string? targetFileName = null;
+            if (!isConfigDirectory)
+            {
+                targetFileName = Path.GetFileName(fullSource);
+                string stagedFile = Path.Combine(stagingDir, targetFileName);
+                File.Copy(fullSource, stagedFile, overwrite: true);
+                ApplyUnixFileMode(stagedFile, fileMode);
+            }
+            else
+            {
+                CopyDirectoryMirror(fullSource, stagingDir, fileMode, dirMode);
+            }
+
+            if (Directory.Exists(fullTargetDir))
+            {
+                Directory.Delete(fullTargetDir, recursive: true);
+            }
+
+            Directory.Move(stagingDir, fullTargetDir);
+            ApplyUnixFileMode(fullTargetDir, dirMode);
+
+            return targetFileName is not null
+                ? Path.Combine(fullTargetDir, targetFileName)
+                : fullTargetDir;
+        }
+        catch
+        {
+            TryDeleteDirectory(stagingDir);
+            throw;
+        }
+    }
+
+    private static void CopyDirectoryMirror(
+        string sourceDir,
+        string destDir,
+        UnixFileMode? fileMode,
+        UnixFileMode? dirMode
+    )
+    {
+        EnsureDirectory(destDir, dirMode);
+
+        foreach (string sourceFile in Directory.GetFiles(sourceDir))
+        {
+            string destFile = Path.Combine(destDir, Path.GetFileName(sourceFile));
+            File.Copy(sourceFile, destFile, overwrite: true);
+            ApplyUnixFileMode(destFile, fileMode);
+        }
+
+        foreach (string subDir in Directory.GetDirectories(sourceDir))
+        {
+            string destSubDir = Path.Combine(destDir, Path.GetFileName(subDir));
+            CopyDirectoryMirror(subDir, destSubDir, fileMode, dirMode);
+        }
+    }
+
+    internal static string FormatSeconds(TimeSpan duration) =>
+        duration.TotalSeconds.ToString("0.#", CultureInfo.InvariantCulture);
 
     internal static void EnsureDirectory(string directoryPath, UnixFileMode? directoryUnixMode = null)
     {

@@ -19,3 +19,7 @@ publish/
 .DS_Store
 Thumbs.db
 *~
+
+# Zig
+.zig-cache/
+zig-out/

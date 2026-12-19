@@ -46,10 +46,21 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
 
+      - name: Setup Zig
+        if: runner.os == 'Windows'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.1'
+
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+
+      - name: Run Zig host tests
+        if: runner.os == 'Windows'
+        working-directory: src/Sheath.WindowsHost
+        run: zig build test --summary all
 
       - name: Run tests
         run: dotnet test

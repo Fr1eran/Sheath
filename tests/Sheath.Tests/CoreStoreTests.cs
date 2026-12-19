@@ -144,39 +144,6 @@ public sealed class CoreStoreTests : IDisposable
     }
 
     [Fact]
-    public void SheathPaths_FlatLayout_ResolvesExpectedPaths()
-    {
-        Assert.Equal(
-            Path.Combine(_paths.DataRoot, "cores"),
-            _paths.CoresDir
-        );
-        Assert.Equal(
-            Path.Combine(_paths.DataRoot, "cores", "versions"),
-            _paths.CoreVersionsDir
-        );
-        Assert.Equal(
-            Path.Combine(_paths.DataRoot, "cores", "versions", "1.14.0"),
-            _paths.GetCoreVersionDir("1.14.0")
-        );
-        Assert.Equal(
-            Path.Combine(_paths.DataRoot, "cores", "versions", "1.14.0", SheathPaths.CoreExecutableName),
-            _paths.GetCoreVersionBinaryPath("1.14.0")
-        );
-        Assert.Equal(
-            Path.Combine(_paths.DataRoot, "cores", "manifest.json"),
-            _paths.CoreManifestPath
-        );
-        Assert.Equal(
-            Path.Combine(_paths.DataRoot, "state"),
-            _paths.StateDir
-        );
-        Assert.Equal(
-            Path.Combine(_paths.ConfigRoot, "settings.json"),
-            _paths.SettingsFilePath
-        );
-    }
-
-    [Fact]
     public async Task CommitInstallAsync_RegistersActivatesAndPrunesAndRollsBackOnIntegrityFailure()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -222,10 +189,7 @@ public sealed class CoreStoreTests : IDisposable
     [Fact]
     public async Task PruneAndCleanup_LockedDirectoryOnWindows_SkipsAndReportsSkippedVersions()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "File-locking test requires Windows.");
 
         CancellationToken ct = TestContext.Current.CancellationToken;
         await InstallDummyVersionAsync("1.14.0", "v0", ct);
@@ -255,26 +219,38 @@ public sealed class CoreStoreTests : IDisposable
         Assert.Null(manifest.PreviousVersion);
     }
 
-    private async Task InstallDummyVersionAsync(
+    [Fact]
+    public async Task WriteAsync_ExceptionDuringTempWrite_DeletesTempFileAndLeavesDestinationIntact()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string destination = Path.Combine(_tempRoot, "atomic", "target.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        await File.WriteAllTextAsync(destination, "original-content", ct);
+
+        string? capturedTempPath = null;
+        await Assert.ThrowsAsync<IOException>(() =>
+            StoreHelper.WriteAsync(
+                destination,
+                async (tempPath, token) =>
+                {
+                    capturedTempPath = tempPath;
+                    await File.WriteAllTextAsync(tempPath, "partial-corrupt-content", token);
+                    throw new IOException("simulated disk failure");
+                },
+                ct: ct
+            )
+        );
+
+        Assert.NotNull(capturedTempPath);
+        Assert.False(File.Exists(capturedTempPath));
+        Assert.Equal("original-content", await File.ReadAllTextAsync(destination, ct));
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(destination)!, "*.tmp"));
+    }
+
+    private Task InstallDummyVersionAsync(
         string version,
         string content,
         CancellationToken ct
-    )
-    {
-        string binaryPath = _paths.GetCoreVersionBinaryPath(version);
-        Directory.CreateDirectory(Path.GetDirectoryName(binaryPath)!);
-        byte[] bytes = Encoding.UTF8.GetBytes(content);
-        await File.WriteAllBytesAsync(binaryPath, bytes, ct);
-
-        if (!OperatingSystem.IsWindows())
-        {
-            File.SetUnixFileMode(
-                binaryPath,
-                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
-            );
-        }
-
-        string sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
-        await _store.CommitInstallAsync(version, sha256, maxKeep: int.MaxValue, ct: ct);
-    }
+    ) =>
+        TestCoreSeeder.SeedManagedCoreAsync(_paths, version, content, ct: ct);
 }

@@ -21,7 +21,11 @@ internal sealed class GitHubReleaseClient(HttpClient httpClient, string? githubT
 {
     private const string SingBoxReleaseApiBase = "https://api.github.com/repos/SagerNet/sing-box/releases";
     private const long ProgressReportIntervalMs = 80;
+    private static readonly TimeSpan ApiRequestTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan DownloadTimeout = TimeSpan.FromMinutes(10);
     private readonly string? _githubToken = string.IsNullOrWhiteSpace(githubToken) ? null : githubToken.Trim();
+
+    internal static HttpClient SharedHttpClient { get; } = CreateHttpClient();
 
     public static string? ResolveGitHubToken(Func<string, string?>? getEnvironmentVariable = null)
     {
@@ -53,9 +57,14 @@ internal sealed class GitHubReleaseClient(HttpClient httpClient, string? githubT
 
     public static HttpClient CreateHttpClient()
     {
-        var client = new HttpClient
+        var handler = new SocketsHttpHandler
         {
-            Timeout = TimeSpan.FromMinutes(10)
+            PooledConnectionLifetime = TimeSpan.FromMinutes(15),
+            ConnectTimeout = TimeSpan.FromSeconds(15),
+        };
+        var client = new HttpClient(handler)
+        {
+            Timeout = Timeout.InfiniteTimeSpan
         };
 
         client.DefaultRequestHeaders.UserAgent.Add(
@@ -74,18 +83,30 @@ internal sealed class GitHubReleaseClient(HttpClient httpClient, string? githubT
         if (!includePrerelease)
         {
             string url = $"{SingBoxReleaseApiBase}/latest";
-            using var request = CreateApiGetRequest(url);
-            using var response = await SendAsync(
-                request,
-                HttpCompletionOption.ResponseContentRead,
-                "Latest stable release",
-                ct);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(ApiRequestTimeout);
 
-            var release = await response.Content.ReadFromJsonAsync(
+            GitHubReleaseDto release;
+            try
+            {
+                using var request = CreateApiGetRequest(url);
+                using var response = await SendAsync(
+                    request,
+                    HttpCompletionOption.ResponseContentRead,
+                    "Latest stable release",
+                    timeoutCts.Token);
+
+                release = await response.Content.ReadFromJsonAsync(
                               SheathJsonContext.Default.GitHubReleaseDto,
-                              ct)
+                              timeoutCts.Token)
                           ?? throw new InvalidDataException(
                               "The GitHub Releases API returned an empty JSON payload.");
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+            {
+                throw new TimeoutException(
+                    $"Fetching latest release timed out after {StoreHelper.FormatSeconds(ApiRequestTimeout)}s.");
+            }
 
             if (release.Draft || release.Prerelease)
             {
@@ -102,26 +123,38 @@ internal sealed class GitHubReleaseClient(HttpClient httpClient, string? githubT
 
         for (int page = 1; page <= maxPages && nextUrl is not null; page++)
         {
-            using var request = CreateApiGetRequest(nextUrl);
-            using var response = await SendAsync(
-                request,
-                HttpCompletionOption.ResponseContentRead,
-                "GitHub releases list",
-                ct);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(ApiRequestTimeout);
 
-            var releases = await response.Content.ReadFromJsonAsync(
+            GitHubReleaseDto[] releases;
+            try
+            {
+                using var request = CreateApiGetRequest(nextUrl);
+                using var response = await SendAsync(
+                    request,
+                    HttpCompletionOption.ResponseContentRead,
+                    "GitHub releases list",
+                    timeoutCts.Token);
+
+                releases = await response.Content.ReadFromJsonAsync(
                                SheathJsonContext.Default.GitHubReleaseDtoArray,
-                               ct)
+                               timeoutCts.Token)
                            ?? throw new InvalidDataException(
                                "The GitHub Releases API returned an empty JSON payload.");
+
+                nextUrl = TryGetNextPageUrl(response.Headers);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+            {
+                throw new TimeoutException(
+                    $"Fetching GitHub releases list timed out after {StoreHelper.FormatSeconds(ApiRequestTimeout)}s.");
+            }
 
             GitHubReleaseDto? found = releases.FirstOrDefault(static r => !r.Draft && r.Prerelease);
             if (found is not null)
             {
                 return found;
             }
-
-            nextUrl = TryGetNextPageUrl(response.Headers);
         }
 
         throw new InvalidOperationException(
@@ -132,22 +165,31 @@ internal sealed class GitHubReleaseClient(HttpClient httpClient, string? githubT
         string version,
         CancellationToken ct = default)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(version);
-
         string tag = NormalizeTag(version.Trim());
         string url = $"{SingBoxReleaseApiBase}/tags/{Uri.EscapeDataString(tag)}";
 
-        using var request = CreateApiGetRequest(url);
-        using var response = await SendAsync(
-            request,
-            HttpCompletionOption.ResponseContentRead,
-            $"Release tag '{tag}'",
-            ct);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(ApiRequestTimeout);
 
-        return await response.Content.ReadFromJsonAsync(
-                   SheathJsonContext.Default.GitHubReleaseDto,
-                   ct)
-               ?? throw new InvalidDataException("The GitHub Releases API returned an empty JSON payload.");
+        try
+        {
+            using var request = CreateApiGetRequest(url);
+            using var response = await SendAsync(
+                request,
+                HttpCompletionOption.ResponseContentRead,
+                $"Release tag '{tag}'",
+                timeoutCts.Token);
+
+            return await response.Content.ReadFromJsonAsync(
+                       SheathJsonContext.Default.GitHubReleaseDto,
+                       timeoutCts.Token)
+                   ?? throw new InvalidDataException("The GitHub Releases API returned an empty JSON payload.");
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"Fetching release tag '{tag}' timed out after {StoreHelper.FormatSeconds(ApiRequestTimeout)}s.");
+        }
     }
 
     public static ResolvedReleaseAsset ResolvePlatformAsset(
@@ -160,7 +202,7 @@ internal sealed class GitHubReleaseClient(HttpClient httpClient, string? githubT
         var arch = GetPlatformArch();
         var expectedAssetName = $"sing-box-{cleanVersion}-{os}-{arch}.{ext}";
 
-        var asset = release.Assets.FirstOrDefault(a =>
+        var asset = (release.Assets ?? []).FirstOrDefault(a =>
             a.Name.Equals(expectedAssetName, StringComparison.OrdinalIgnoreCase)
         ) ?? throw new FileNotFoundException(
             $"Cannot find matched package: {expectedAssetName} in Release {release.TagName}");
@@ -185,54 +227,67 @@ internal sealed class GitHubReleaseClient(HttpClient httpClient, string? githubT
                 destinationFilePath,
                 async (tempPath, token) =>
                 {
-                    using var request = new HttpRequestMessage(HttpMethod.Get, downloadUrl);
-                    using var response = await SendAsync(
-                        request,
-                        HttpCompletionOption.ResponseHeadersRead,
-                        $"Download asset at '{downloadUrl}'",
-                        token);
+                    using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    timeoutCts.CancelAfter(DownloadTimeout);
+                    CancellationToken downloadToken = timeoutCts.Token;
 
-                    var totalBytes = response.Content.Headers.ContentLength;
-                    long bytesRead = 0;
-                    long lastReportTick = Environment.TickCount64;
-                    long lastReportedBytes = -1;
-
-                    await using Stream remoteStream = await response.Content.ReadAsStreamAsync(token);
-                    using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-
-                    // Compute hash code while downloading
-                    await using (var fileStream = File.Create(tempPath))
+                    try
                     {
-                        int read;
-                        while ((read = await remoteStream.ReadAsync(buffer, token)) > 0)
-                        {
-                            await fileStream.WriteAsync(buffer.AsMemory(0, read), token);
-                            hasher.AppendData(buffer.AsSpan(0, read));
-                            bytesRead += read;
+                        using var request = new HttpRequestMessage(HttpMethod.Get, downloadUrl);
+                        using var response = await SendAsync(
+                            request,
+                            HttpCompletionOption.ResponseHeadersRead,
+                            $"Download asset at '{downloadUrl}'",
+                            downloadToken);
 
-                            if (progress is not null)
+                        var totalBytes = response.Content.Headers.ContentLength;
+                        long bytesRead = 0;
+                        long lastReportTick = Environment.TickCount64;
+                        long lastReportedBytes = -1;
+
+                        await using Stream remoteStream = await response.Content.ReadAsStreamAsync(downloadToken);
+                        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+
+                        // Compute hash code while downloading
+                        await using (var fileStream = StoreHelper.OpenCreateAsync(tempPath))
+                        {
+                            int read;
+                            while ((read = await remoteStream.ReadAsync(buffer, downloadToken)) > 0)
                             {
-                                long now = Environment.TickCount64;
-                                if (now - lastReportTick >= ProgressReportIntervalMs)
+                                await fileStream.WriteAsync(buffer.AsMemory(0, read), downloadToken);
+                                hasher.AppendData(buffer.AsSpan(0, read));
+                                bytesRead += read;
+
+                                if (progress is not null)
                                 {
-                                    progress.Report(new DownloadProgress(bytesRead, totalBytes));
-                                    lastReportTick = now;
-                                    lastReportedBytes = bytesRead;
+                                    long now = Environment.TickCount64;
+                                    if (now - lastReportTick >= ProgressReportIntervalMs)
+                                    {
+                                        progress.Report(new DownloadProgress(bytesRead, totalBytes));
+                                        lastReportTick = now;
+                                        lastReportedBytes = bytesRead;
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    if (progress is not null && lastReportedBytes != bytesRead)
-                    {
-                        progress.Report(new DownloadProgress(bytesRead, totalBytes));
-                    }
+                        if (progress is not null && lastReportedBytes != bytesRead)
+                        {
+                            progress.Report(new DownloadProgress(bytesRead, totalBytes));
+                        }
 
-                    var actualSha256 = Convert.ToHexStringLower(hasher.GetHashAndReset());
-                    if (!actualSha256.Equals(expectedSha256, StringComparison.OrdinalIgnoreCase))
+                        var actualSha256 = Convert.ToHexStringLower(hasher.GetHashAndReset());
+                        if (!actualSha256.Equals(expectedSha256, StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new InvalidDataException(
+                                $"SHA-256 check failed! expected: {expectedSha256}, actual: {actualSha256}");
+                        }
+                    }
+                    catch (OperationCanceledException) when (
+                        !token.IsCancellationRequested && timeoutCts.IsCancellationRequested)
                     {
-                        throw new InvalidDataException(
-                            $"SHA-256 check failed! expected: {expectedSha256}, actual: {actualSha256}");
+                        throw new TimeoutException(
+                            $"Downloading '{downloadUrl}' timed out after {StoreHelper.FormatSeconds(DownloadTimeout)}s.");
                     }
                 },
                 ct: ct);
@@ -370,7 +425,7 @@ internal sealed class GitHubReleaseClient(HttpClient httpClient, string? githubT
 
         foreach (var c in value)
         {
-            if (!Uri.IsHexDigit(c))
+            if (!char.IsAsciiHexDigit(c))
             {
                 return false;
             }

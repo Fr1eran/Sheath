@@ -28,10 +28,6 @@ internal sealed class WindowsProcessPlatform : IProcessPlatform
         Func<bool> isNativeSudoEnabled
     )
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(stateDir);
-        ArgumentNullException.ThrowIfNull(probeWrite);
-        ArgumentNullException.ThrowIfNull(isNativeSudoEnabled);
-
         try
         {
             probeWrite(stateDir);
@@ -47,47 +43,6 @@ internal sealed class WindowsProcessPlatform : IProcessPlatform
         }
     }
 
-    internal static ProcessStartInfo BuildForegroundStartInfo(
-        string executablePath,
-        IReadOnlyList<string> arguments,
-        string workingDirectory
-    )
-    {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = executablePath,
-            WorkingDirectory = workingDirectory,
-            UseShellExecute = false,
-        };
-
-        if (OperatingSystem.IsWindows())
-        {
-            // Keep CreateNewProcessGroup = false so Windows delivers CTRL_C_EVENT
-            // naturally to sing-box.exe for graceful shutdown (e.g. Wintun teardown).
-            startInfo.CreateNewProcessGroup = false;
-        }
-
-        foreach (string arg in arguments)
-        {
-            startInfo.ArgumentList.Add(arg);
-        }
-
-        return startInfo;
-    }
-
-    internal static bool HandleCancelKeyPress(ref int cancelCount, Action killProcessTree)
-    {
-        ArgumentNullException.ThrowIfNull(killProcessTree);
-
-        int count = Interlocked.Increment(ref cancelCount);
-        if (count >= 2)
-        {
-            killProcessTree();
-        }
-
-        return true;
-    }
-
     public async Task<int> RunForegroundAsync(
         string executablePath,
         IReadOnlyList<string> arguments,
@@ -95,7 +50,7 @@ internal sealed class WindowsProcessPlatform : IProcessPlatform
         CancellationToken ct = default
     )
     {
-        ProcessStartInfo startInfo = BuildForegroundStartInfo(
+        ProcessStartInfo startInfo = ProcessRunner.BuildForegroundStartInfo(
             executablePath,
             arguments,
             workingDirectory
@@ -111,7 +66,11 @@ internal sealed class WindowsProcessPlatform : IProcessPlatform
 
         void OnCancelKeyPress(object? sender, ConsoleCancelEventArgs e)
         {
-            e.Cancel = HandleCancelKeyPress(ref cancelCount, () => TryKillProcessTree(process));
+            e.Cancel = true;
+            if (Interlocked.Increment(ref cancelCount) >= 2)
+            {
+                TryKillProcessTree(process);
+            }
         }
 
         Console.CancelKeyPress += OnCancelKeyPress;
@@ -137,51 +96,23 @@ internal sealed class WindowsProcessPlatform : IProcessPlatform
         Directory.CreateDirectory(stateDir);
         string probePath = Path.Combine(stateDir, $".sheath-write-probe-{Guid.NewGuid():N}.tmp");
 
-        try
-        {
-            using var stream = new FileStream(
-                probePath,
-                FileMode.CreateNew,
-                FileAccess.Write,
-                FileShare.None
-            );
-        }
-        finally
-        {
-            TryDeleteProbeFile(probePath);
-        }
-    }
-
-    private static void TryDeleteProbeFile(string probePath)
-    {
-        try
-        {
-            if (File.Exists(probePath))
-            {
-                File.Delete(probePath);
-            }
-        }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
-        }
+        using var stream = new FileStream(
+            probePath,
+            FileMode.CreateNew,
+            FileAccess.Write,
+            FileShare.None,
+            bufferSize: 1,
+            FileOptions.DeleteOnClose
+        );
     }
 
     private static void TryKillProcessTree(Process process)
     {
         try
         {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
+            process.Kill(entireProcessTree: true);
         }
-        catch (InvalidOperationException)
-        {
-        }
-        catch (Win32Exception)
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
         {
         }
     }
@@ -190,15 +121,9 @@ internal sealed class WindowsProcessPlatform : IProcessPlatform
     {
         try
         {
-            if (!process.HasExited)
-            {
-                process.WaitForExit(timeoutMs);
-            }
+            process.WaitForExit(timeoutMs);
         }
-        catch (InvalidOperationException)
-        {
-        }
-        catch (Win32Exception)
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
         {
         }
     }

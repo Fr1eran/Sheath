@@ -7,10 +7,7 @@ internal sealed record CoreInstallPlan(
     SheathSettingsDto Settings,
     CoreManifestDto Manifest,
     bool AlreadyCached
-)
-{
-    public bool PreferSystemCore => Settings.PreferSystemCore;
-}
+);
 
 internal sealed record CoreInstallResult(
     string Version,
@@ -60,54 +57,9 @@ internal sealed class CoreManager(
     internal static string NormalizeVersion(string rawVersion) =>
         rawVersion.Trim().TrimStart('v', 'V');
 
-    public async Task<CoreInstallResult> InstallAsync(
-        GitHubReleaseClient releaseClient,
-        string? rawVersion = null,
-        bool prerelease = false,
-        string? mirror = null,
-        bool noMirror = false,
-        IProgress<DownloadProgress>? progress = null,
-        CancellationToken ct = default
-    )
-    {
-        SheathSettingsDto settings = await settingsStore.LoadAsync(ct);
-        CoreManifestDto manifest = await coreStore.LoadManifestAsync(ct);
-
-        CoreInstallResult? cached = await TryActivateCachedInstallAsync(
-            rawVersion,
-            settings,
-            manifest,
-            ct
-        );
-        if (cached is not null)
-        {
-            return cached;
-        }
-
-        CoreInstallPlan plan = await ResolveInstallReleaseAsync(
-            releaseClient,
-            rawVersion,
-            prerelease,
-            mirror,
-            noMirror,
-            settings,
-            manifest,
-            ct
-        );
-
-        return await ExecuteInstallAsync(releaseClient, plan, progress, ct);
-    }
-
-    internal Task<CoreInstallResult?> TryActivateCachedInstallAsync(
+    internal async Task<CoreInstallResult?> TryActivateCachedInstallAsync(
         string? rawVersion,
         CancellationToken ct = default
-    ) => TryActivateCachedInstallAsync(rawVersion, settings: null, manifest: null, ct);
-
-    private async Task<CoreInstallResult?> TryActivateCachedInstallAsync(
-        string? rawVersion,
-        SheathSettingsDto? settings,
-        CoreManifestDto? manifest,
-        CancellationToken ct
     )
     {
         if (string.IsNullOrWhiteSpace(rawVersion))
@@ -116,19 +68,17 @@ internal sealed class CoreManager(
         }
 
         string normalizedVersion = NormalizeVersion(rawVersion);
-        manifest ??= await coreStore.LoadManifestAsync(ct);
+        CoreManifestDto manifest = await coreStore.LoadManifestAsync(ct);
         if (!manifest.Versions.ContainsKey(normalizedVersion))
         {
             return null;
         }
 
-        settings ??= await settingsStore.LoadAsync(ct);
+        SheathSettingsDto settings = await settingsStore.LoadAsync(ct);
 
-        await coreStore.EnsureVersionIntegrityAsync(manifest, normalizedVersion, ct);
         CorePruneResult pruneResult = await coreStore.ActivateAndPruneAsync(
             normalizedVersion,
             settings.MaxKeepVersions,
-            [],
             ct
         );
 
@@ -141,40 +91,19 @@ internal sealed class CoreManager(
         );
     }
 
-    internal Task<CoreInstallPlan> ResolveInstallReleaseAsync(
+    internal async Task<CoreInstallPlan> ResolveInstallReleaseAsync(
         GitHubReleaseClient releaseClient,
         string? rawVersion,
         bool prerelease = false,
         string? mirror = null,
         bool noMirror = false,
         CancellationToken ct = default
-    ) =>
-        ResolveInstallReleaseAsync(
-            releaseClient,
-            rawVersion,
-            prerelease,
-            mirror,
-            noMirror,
-            settings: null,
-            manifest: null,
-            ct
-        );
-
-    private async Task<CoreInstallPlan> ResolveInstallReleaseAsync(
-        GitHubReleaseClient releaseClient,
-        string? rawVersion,
-        bool prerelease,
-        string? mirror,
-        bool noMirror,
-        SheathSettingsDto? settings,
-        CoreManifestDto? manifest,
-        CancellationToken ct
     )
     {
-        settings ??= await settingsStore.LoadAsync(ct);
+        SheathSettingsDto settings = await settingsStore.LoadAsync(ct);
         string? effectiveMirror = SettingsStore.ResolveEffectiveMirrorUrl(mirror, noMirror, settings);
 
-        manifest ??= await coreStore.LoadManifestAsync(ct);
+        CoreManifestDto manifest = await coreStore.LoadManifestAsync(ct);
 
         GitHubReleaseDto release;
         if (!string.IsNullOrWhiteSpace(rawVersion))
@@ -215,11 +144,9 @@ internal sealed class CoreManager(
         CorePruneResult pruneResult;
         if (plan.AlreadyCached)
         {
-            await coreStore.EnsureVersionIntegrityAsync(plan.Manifest, plan.Asset.Version, ct);
             pruneResult = await coreStore.ActivateAndPruneAsync(
                 plan.Asset.Version,
                 plan.Settings.MaxKeepVersions,
-                [],
                 ct
             );
         }
@@ -236,7 +163,6 @@ internal sealed class CoreManager(
                 plan.Asset.Version,
                 sha256,
                 maxKeep: plan.Settings.MaxKeepVersions,
-                [],
                 ct
             );
         }
@@ -307,12 +233,6 @@ internal sealed class CoreManager(
         }
 
         string normalizedVersion = NormalizeVersion(rawVersion!);
-        CoreManifestDto manifest = await coreStore.LoadManifestAsync(ct);
-        if (!manifest.Versions.ContainsKey(normalizedVersion))
-        {
-            throw new KeyNotFoundException($"Version '{normalizedVersion}' is not installed.");
-        }
-
         await coreStore.ActivateAsync(normalizedVersion, ct);
         await settingsStore.SetPreferSystemCoreAsync(false, ct);
         return new CoreUseResult(normalizedVersion, PreferSystemCore: false);
@@ -323,10 +243,9 @@ internal sealed class CoreManager(
         CancellationToken ct = default
     )
     {
-        IReadOnlyList<string> candidates = await coreStore.GetCleanupCandidatesAsync(ct);
-
         if (dryRun)
         {
+            IReadOnlyList<string> candidates = await coreStore.GetCleanupCandidatesAsync(ct);
             return new CoreCleanupResult(
                 DryRun: true,
                 PlannedVersions: candidates,
@@ -335,7 +254,7 @@ internal sealed class CoreManager(
             );
         }
 
-        CorePruneResult result = await coreStore.CleanupAsync([], ct);
+        CorePruneResult result = await coreStore.CleanupAsync(ct);
         List<string> planned = [.. result.RemovedVersions, .. result.SkippedVersions];
         return new CoreCleanupResult(
             DryRun: false,

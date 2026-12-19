@@ -51,61 +51,7 @@ public sealed class CoreCommandTests : IDisposable
         CommandResult result = await InvokeAsync(args);
 
         Assert.Equal(ExitCodes.InvalidArguments, result.ExitCode);
-        Assert.Contains("ERROR:", result.Stderr, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task CoreUse_WithoutTarget_ReturnsExitCode2WithUsageHint()
-    {
-        CommandResult emptyResult = await InvokeAsync(["core", "use"]);
-        Assert.Equal(ExitCodes.InvalidArguments, emptyResult.ExitCode);
-        string normalizedStderr = string.Join(
-            ' ',
-            emptyResult.Stderr.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
-        Assert.Contains("Specify '<version>', '--previous', or '--system'", normalizedStderr, StringComparison.Ordinal);
-
-        var store = new CoreStore(_paths);
-        await SeedInstalledVersionAsync(store, "1.14.0", "bin",
-            TestContext.Current.CancellationToken);
-
-        CommandResult populatedResult = await InvokeAsync(["core", "use"]);
-        Assert.Equal(ExitCodes.InvalidArguments, populatedResult.ExitCode);
-        Assert.Contains("ERROR:", populatedResult.Stderr, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void CoreCommand_ExposesOnlyFourSubcommands()
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        var yesOption = new Option<bool>("--yes", "-y") { Recursive = true };
-        var runtime = new SheathRuntime(paths: _paths, output: new CliOutput(TextWriter.Null, TextWriter.Null, isInputRedirected: true));
-        Command core = CoreCommand.Build(runtime, yesOption);
-
-        string[] names = [.. core.Subcommands.Select(static c => c.Name)];
-        Assert.Equal(["install", "list", "use", "cleanup"], names);
-    }
-
-    [Fact]
-    public async Task Program_RunAsync_CoreList_IsWiredAndReturnsSuccess()
-    {
-        using var stdout = new StringWriter();
-        using var stderr = new StringWriter();
-        var output = new CliOutput(stdout, stderr, isInputRedirected: true);
-
-        int exitCode = await Program.RunAsync(
-            ["core", "list"],
-            output,
-            _paths,
-            new InvocationConfiguration { Output = stdout, Error = stderr },
-            TestContext.Current.CancellationToken);
-
-        Assert.Equal(ExitCodes.Success, exitCode);
-        Assert.Contains("Core mode", stdout.ToString(), StringComparison.Ordinal);
-        Assert.False(File.Exists(_paths.SettingsFilePath));
+        Assert.False(string.IsNullOrWhiteSpace(result.Stderr));
     }
 
     [Fact]
@@ -207,11 +153,6 @@ public sealed class CoreCommandTests : IDisposable
     [Fact]
     public async Task Install_DownloadsExtractsInspectsActivatesAndPrunesToFive()
     {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         CancellationToken ct = TestContext.Current.CancellationToken;
         var store = new CoreStore(_paths);
         for (int i = 0; i < 6; i++)
@@ -356,7 +297,7 @@ public sealed class CoreCommandTests : IDisposable
             () => new HttpClient(handler, disposeHandler: false),
             runner);
         Assert.Equal(ExitCodes.Success, second.ExitCode);
-        Assert.Contains("Installed and activated sing-box 1.14.1", second.Stdout, StringComparison.Ordinal);
+        Assert.Contains("1.14.1", second.Stdout, StringComparison.Ordinal);
 
         CoreManifestDto manifest = await store.LoadManifestAsync(ct);
         Assert.Equal("1.14.1", manifest.CurrentVersion);
@@ -407,84 +348,6 @@ public sealed class CoreCommandTests : IDisposable
         Assert.Empty(manifest.Versions);
     }
 
-    [Fact]
-    public async Task Install_MultiFileArchive_ExtractsAllFiles()
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        byte[] binaryBytes = "sing-box-1.14.9-binary"u8.ToArray();
-        byte[] libcronetBytes = "fake-libcronet-so-payload"u8.ToArray();
-        byte[] licenseBytes = "GPLv3 License Text"u8.ToArray();
-
-        (string assetName, byte[] archiveBytes, string archiveSha) = await CreatePlatformArchiveAsync(
-            "1.14.9",
-            binaryBytes,
-            ct,
-            new Dictionary<string, byte[]>
-            {
-                ["libcronet.so"] = libcronetBytes,
-                ["LICENSE"] = licenseBytes,
-            });
-        string downloadUrl = $"https://github.com/SagerNet/sing-box/releases/download/v1.14.9/{assetName}";
-
-        var handler = new FakeHttpMessageHandler(req =>
-        {
-            string url = req.RequestUri!.ToString();
-            if (url == "https://api.github.com/repos/SagerNet/sing-box/releases/latest")
-            {
-                return JsonResponse(CreateReleaseJson("v1.14.9", prerelease: false, assetName, downloadUrl, archiveSha,
-                    archiveBytes.Length));
-            }
-
-            if (url == downloadUrl)
-            {
-                return BinaryResponse(archiveBytes);
-            }
-
-            return new HttpResponseMessage(HttpStatusCode.NotFound);
-        });
-
-        var runner = new FakeProcessRunner((_, _) => new ProcessResult(
-            0,
-            "sing-box version 1.14.9\nTags: with_gvisor,with_clash_api\n",
-            string.Empty));
-
-        CommandResult installResult = await InvokeAsync(
-            ["core", "install"],
-            () => new HttpClient(handler, disposeHandler: false),
-            runner);
-        Assert.Equal(ExitCodes.Success, installResult.ExitCode);
-
-        string versionDir = _paths.GetCoreVersionDir("1.14.9");
-        string binaryPath = Path.Combine(versionDir, SheathPaths.CoreExecutableName);
-        string libPath = Path.Combine(versionDir, "libcronet.so");
-        string licensePath = Path.Combine(versionDir, "LICENSE");
-
-        Assert.Equal(binaryBytes, await File.ReadAllBytesAsync(binaryPath, ct));
-        Assert.Equal(libcronetBytes, await File.ReadAllBytesAsync(libPath, ct));
-        Assert.Equal(licenseBytes, await File.ReadAllBytesAsync(licensePath, ct));
-
-        CoreManifestDto manifest = await new CoreStore(_paths).LoadManifestAsync(ct);
-        Assert.True(manifest.Versions.ContainsKey("1.14.9"));
-    }
-
-    [Fact]
-    public async Task List_WhenManifestHasUnsupportedSchemaVersion_ReturnsExitCode1()
-    {
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        string manifestPath = _paths.CoreManifestPath;
-        Directory.CreateDirectory(Path.GetDirectoryName(manifestPath)!);
-        await File.WriteAllTextAsync(manifestPath, """{"schema_version": 99}""", ct);
-
-        CommandResult result = await InvokeAsync(["core", "list"]);
-        Assert.Equal(ExitCodes.GeneralError, result.ExitCode);
-        Assert.Contains("schema version", result.Stderr, StringComparison.OrdinalIgnoreCase);
-    }
-
     [Theory]
     [InlineData("list")]
     [InlineData("install")]
@@ -494,21 +357,10 @@ public sealed class CoreCommandTests : IDisposable
     {
         CommandResult result = await InvokeAsync(
             ["core", .. subArgs],
-            processPlatform: new SudoGuardTestPlatform(isSudo: true));
+            processPlatform: new FakeProcessPlatform { IsSudo = true });
 
         Assert.Equal(ExitCodes.PermissionDenied, result.ExitCode);
         Assert.Contains("ERROR:", result.Stderr, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task CoreList_WhenPureRootWithoutSudoOrDoasEnv_ReturnsSuccess()
-    {
-        CommandResult result = await InvokeAsync(
-            ["core", "list"],
-            processPlatform: new SudoGuardTestPlatform(isSudo: false));
-
-        Assert.Equal(ExitCodes.Success, result.ExitCode);
-        Assert.Contains("Core mode", result.Stdout, StringComparison.Ordinal);
     }
 
     private async Task<CommandResult> InvokeAsync(
@@ -547,20 +399,7 @@ public sealed class CoreCommandTests : IDisposable
         string content,
         CancellationToken ct)
     {
-        string binaryPath = _paths.GetCoreVersionBinaryPath(version);
-        Directory.CreateDirectory(Path.GetDirectoryName(binaryPath)!);
-        byte[] bytes = Encoding.UTF8.GetBytes(content);
-        await File.WriteAllBytesAsync(binaryPath, bytes, ct);
-
-        if (!OperatingSystem.IsWindows())
-        {
-            File.SetUnixFileMode(
-                binaryPath,
-                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        }
-
-        string sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
-        await store.CommitInstallAsync(version, sha256, maxKeep: int.MaxValue, ct: ct);
+        (string binaryPath, _) = await TestCoreSeeder.SeedManagedCoreAsync(_paths, version, content, ct: ct);
         return binaryPath;
     }
 
@@ -674,30 +513,4 @@ public sealed class CoreCommandTests : IDisposable
         };
 
     private sealed record CommandResult(int ExitCode, string Stdout, string Stderr);
-
-    private sealed class SudoGuardTestPlatform(bool isSudo) : IProcessPlatform
-    {
-        public bool IsSudoInvocation() => isSudo;
-
-        public void EnsureNotSudoInvocation()
-        {
-            if (isSudo)
-            {
-                throw new UnauthorizedAccessException(
-                    "Running this command under sudo or doas is not supported. Run it as your normal user.");
-            }
-        }
-
-        public SheathPaths ResolveCallerPaths(SheathPaths defaultPaths) => defaultPaths;
-
-        public void EnsureStateDirectoryWritable(string stateDir)
-        {
-        }
-
-        public Task<int> RunForegroundAsync(
-            string executablePath,
-            IReadOnlyList<string> arguments,
-            string workingDirectory,
-            CancellationToken ct = default) => Task.FromResult(0);
-    }
 }

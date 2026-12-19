@@ -49,16 +49,16 @@ internal sealed record GitHubAssetDto(
     string Name,
     string BrowserDownloadUrl,
     long Size,
-    string? Digest
+    string? Digest = null
 );
 
 internal sealed record GitHubReleaseDto(
     string TagName,
-    string? Body,
-    bool Prerelease,
-    bool Draft,
-    DateTimeOffset? PublishedAt,
-    IReadOnlyList<GitHubAssetDto> Assets
+    string? Body = null,
+    bool Prerelease = false,
+    bool Draft = false,
+    DateTimeOffset? PublishedAt = null,
+    IReadOnlyList<GitHubAssetDto>? Assets = null
 );
 
 [JsonSourceGenerationOptions(
@@ -66,7 +66,8 @@ internal sealed record GitHubReleaseDto(
     PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower,
     WriteIndented = true,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-    RespectNullableAnnotations = true
+    RespectNullableAnnotations = true,
+    RespectRequiredConstructorParameters = true
 )]
 [JsonSerializable(typeof(SheathSettingsDto))]
 [JsonSerializable(typeof(CoreManifestDto))]

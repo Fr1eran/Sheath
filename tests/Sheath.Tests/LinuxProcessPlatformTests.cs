@@ -110,22 +110,6 @@ public sealed class LinuxProcessPlatformTests : IDisposable
     }
 
     [Fact]
-    public void BuildForegroundStartInfo_RunsExecutableDirectlyInForeground()
-    {
-        ProcessStartInfo direct = LinuxProcessPlatform.BuildForegroundStartInfo(
-            "/usr/bin/sing-box",
-            ["run", "-c", "/etc/sing-box/config.json"],
-            _tempRoot
-        );
-        Assert.Equal("/usr/bin/sing-box", direct.FileName);
-        Assert.Equal(_tempRoot, direct.WorkingDirectory);
-        Assert.False(direct.UseShellExecute);
-        Assert.False(direct.RedirectStandardOutput);
-        Assert.False(direct.RedirectStandardError);
-        Assert.Equal(["run", "-c", "/etc/sing-box/config.json"], direct.ArgumentList);
-    }
-
-    [Fact]
     public void ResolveCallerPaths_WhenNotPrivilegedOrNoCallerEnv_ReturnsDefaultPaths()
     {
         var defaultPaths = new SheathPaths("/root/.local/share/sheath", "/root/.config/sheath");

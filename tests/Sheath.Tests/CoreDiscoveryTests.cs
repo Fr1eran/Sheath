@@ -210,6 +210,130 @@ public sealed class CoreDiscoveryTests : IDisposable
         Assert.Equal(pathBin, externalOnly.BinaryPath);
     }
 
+    [Fact]
+    public async Task InspectAsync_InternalTimeout_ThrowsTimeoutException()
+    {
+        string fakeBinary = CreateRunnableDummy(Path.Combine(_tempRoot, "timeout-bin", SheathPaths.CoreExecutableName));
+        var runner = new DelayedProcessRunner();
+        var inspector = new CoreInspector(runner, inspectTimeout: TimeSpan.FromMilliseconds(30));
+
+        await Assert.ThrowsAsync<TimeoutException>(() =>
+            inspector.InspectAsync(fakeBinary, TestContext.Current.CancellationToken)
+        );
+    }
+
+    [Fact]
+    public async Task InspectAsync_CallerCancellation_ThrowsOperationCanceledException()
+    {
+        string fakeBinary = CreateRunnableDummy(Path.Combine(_tempRoot, "cancel-bin", SheathPaths.CoreExecutableName));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runner = new DelayedProcessRunner(started);
+        var inspector = new CoreInspector(runner, inspectTimeout: TimeSpan.FromSeconds(10));
+
+        using var callerCts = CancellationTokenSource.CreateLinkedTokenSource(
+            TestContext.Current.CancellationToken
+        );
+
+        Task<CoreMetadata> inspectTask = inspector.InspectAsync(fakeBinary, callerCts.Token);
+        await started.Task;
+        await callerCts.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => inspectTask);
+    }
+
+    [Fact]
+    public async Task InspectAsync_AlreadyCanceledCallerToken_ThrowsOperationCanceledException()
+    {
+        string fakeBinary = CreateRunnableDummy(Path.Combine(_tempRoot, "precancel-bin", SheathPaths.CoreExecutableName));
+        var runner = new DelayedProcessRunner();
+        var inspector = new CoreInspector(runner, inspectTimeout: TimeSpan.Zero);
+
+        using var callerCts = CancellationTokenSource.CreateLinkedTokenSource(
+            TestContext.Current.CancellationToken
+        );
+        await callerCts.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            inspector.InspectAsync(fakeBinary, callerCts.Token)
+        );
+    }
+
+    [Fact]
+    public async Task CoreBinaryResolver_ResolveAsync_VerifiesIntegrityWhenRequestedAndThrowsWhenMissing()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var paths = new SheathPaths(
+            dataRoot: Path.Combine(_tempRoot, "resolver-data"),
+            configRoot: Path.Combine(_tempRoot, "resolver-config")
+        );
+        var emptyLocator = new CoreLocator(
+            paths,
+            pathOverride: string.Empty,
+            defaultCandidatesOverride: []
+        );
+
+        // Missing core throws FileNotFoundException
+        await Assert.ThrowsAsync<FileNotFoundException>(() =>
+            CoreBinaryResolver.ResolveAsync(paths, emptyLocator, verifyIntegrity: true, ct: ct)
+        );
+
+        // Seed valid managed core
+        (string binaryPath, _) = await TestCoreSeeder.SeedManagedCoreAsync(
+            paths,
+            "1.14.9",
+            "valid-core-bytes",
+            ct: ct
+        );
+
+        ResolvedCoreBinary valid = await CoreBinaryResolver.ResolveAsync(
+            paths,
+            emptyLocator,
+            verifyIntegrity: true,
+            ct: ct
+        );
+        Assert.Equal(binaryPath, valid.BinaryPath);
+        Assert.Equal(CoreSource.Managed, valid.Source);
+        Assert.Equal("1.14.9", valid.Version);
+
+        // Tamper managed binary on disk
+        await File.WriteAllBytesAsync(binaryPath, "tampered-bytes"u8.ToArray(), ct);
+
+        // verifyIntegrity: false allows tampered binary without hashing
+        ResolvedCoreBinary unverified = await CoreBinaryResolver.ResolveAsync(
+            paths,
+            emptyLocator,
+            verifyIntegrity: false,
+            ct: ct
+        );
+        Assert.Equal(binaryPath, unverified.BinaryPath);
+
+        // verifyIntegrity: true rejects tampered binary
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            CoreBinaryResolver.ResolveAsync(paths, emptyLocator, verifyIntegrity: true, ct: ct)
+        );
+    }
+
+    [Fact]
+    public async Task ProcessRunner_RunAsync_CancellationKillsProcessTreeWithoutDeadlockingPipes()
+    {
+        var runner = new ProcessRunner();
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(
+            TestContext.Current.CancellationToken
+        );
+        cts.CancelAfter(TimeSpan.FromMilliseconds(400));
+
+        string program = OperatingSystem.IsWindows() ? "powershell" : "/bin/sh";
+        string[] args = OperatingSystem.IsWindows()
+            ? ["-NoProfile", "-Command", "Write-Output stdout-line; [Console]::Error.WriteLine('stderr-line'); Start-Sleep -Seconds 30"]
+            : ["-c", "echo stdout-line; echo stderr-line >&2; sleep 30"];
+
+        Task<ProcessResult> runTask = runner.RunAsync(program, args, ct: cts.Token);
+        Task completed = await Task.WhenAny(runTask, Task.Delay(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+
+        Assert.Same(runTask, completed);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runTask);
+    }
+
     private static string ReadFixture(string fileName) =>
         File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", fileName));
 

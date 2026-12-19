@@ -38,25 +38,45 @@ public sealed class ArchiveExtractorTests : IDisposable
         }
     }
 
-    [Fact]
-    public async Task ExtractAllAsync_TarGzWithSingleTopLevelFolder_StripsFolderAndSetsPermissions()
+    [Theory]
+    [InlineData(".tar.gz", "sing-box-1.14.9-linux-amd64")]
+    [InlineData(".zip", "sing-box-1.14.9-windows-amd64")]
+    public async Task ExtractAllAsync_SingleTopLevelFolder_StripsFolderAndSetsPermissions(
+        string extension,
+        string outerDir
+    )
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string archivePath = Path.Combine(_tempRoot, "sing-box.tar.gz");
-        string destDir = Path.Combine(_tempRoot, "out-targz");
-        const string outerDir = "sing-box-1.14.9-linux-amd64";
+        string archivePath = Path.Combine(_tempRoot, $"sing-box{extension}");
+        string destDir = Path.Combine(_tempRoot, $"out-{extension.TrimStart('.')}");
 
-        await CreateTarGzAsync(
-            archivePath,
-            [
-                new TarFixtureEntry(TarEntryType.Directory, $"{outerDir}/"),
-                new TarFixtureEntry(TarEntryType.RegularFile, $"{outerDir}/{SheathPaths.CoreExecutableName}",
-                    "binary-data"),
-                new TarFixtureEntry(TarEntryType.RegularFile, $"{outerDir}/libcronet.so", "cronet-lib"),
-                new TarFixtureEntry(TarEntryType.RegularFile, $"{outerDir}/LICENSE", "mit-license"),
-            ],
-            ct
-        );
+        if (extension == ".tar.gz")
+        {
+            await CreateTarGzAsync(
+                archivePath,
+                [
+                    new TarFixtureEntry(TarEntryType.Directory, $"{outerDir}/"),
+                    new TarFixtureEntry(TarEntryType.RegularFile, $"{outerDir}/{SheathPaths.CoreExecutableName}",
+                        "binary-data"),
+                    new TarFixtureEntry(TarEntryType.RegularFile, $"{outerDir}/libcronet.so", "cronet-lib"),
+                    new TarFixtureEntry(TarEntryType.RegularFile, $"{outerDir}/LICENSE", "mit-license"),
+                ],
+                ct
+            );
+        }
+        else
+        {
+            await CreateZipAsync(
+                archivePath,
+                [
+                    new ZipFixtureEntry($"{outerDir}/"),
+                    new ZipFixtureEntry($"{outerDir}/{SheathPaths.CoreExecutableName}", "binary-data"),
+                    new ZipFixtureEntry($"{outerDir}/libcronet.so", "cronet-lib"),
+                    new ZipFixtureEntry($"{outerDir}/LICENSE", "mit-license"),
+                ],
+                ct
+            );
+        }
 
         await ArchiveExtractor.ExtractAllAsync(archivePath, destDir, ct);
 
@@ -70,20 +90,20 @@ public sealed class ArchiveExtractorTests : IDisposable
     }
 
     [Fact]
-    public async Task ExtractAllAsync_ZipWithSingleTopLevelFolder_StripsFolderAndSetsPermissions()
+    public async Task ExtractAllAsync_WindowsReleaseZipLayout_StripsTopLevelFolderAndSkipsDosDirectoryEntries()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string archivePath = Path.Combine(_tempRoot, "sing-box.zip");
-        string destDir = Path.Combine(_tempRoot, "out-zip");
+        string archivePath = Path.Combine(_tempRoot, "sing-box-1.14.9-windows-amd64.zip");
+        string destDir = Path.Combine(_tempRoot, "out-win-zip");
         const string outerDir = "sing-box-1.14.9-windows-amd64";
+        const int dosDirectoryAttribute = 0x10;
 
         await CreateZipAsync(
             archivePath,
             [
-                new ZipFixtureEntry($"{outerDir}/"),
-                new ZipFixtureEntry($"{outerDir}/{SheathPaths.CoreExecutableName}", "binary-data"),
-                new ZipFixtureEntry($"{outerDir}/libcronet.so", "cronet-lib"),
-                new ZipFixtureEntry($"{outerDir}/LICENSE", "mit-license"),
+                new ZipFixtureEntry($"{outerDir}/", ExternalAttributes: dosDirectoryAttribute),
+                new ZipFixtureEntry($"{outerDir}/{SheathPaths.CoreExecutableName}", "mz-sing-box-binary"),
+                new ZipFixtureEntry($"{outerDir}/LICENSE", "gpl-v3-license"),
             ],
             ct
         );
@@ -91,12 +111,45 @@ public sealed class ArchiveExtractorTests : IDisposable
         await ArchiveExtractor.ExtractAllAsync(archivePath, destDir, ct);
 
         Assert.False(Directory.Exists(Path.Combine(destDir, outerDir)));
-        Assert.Equal("binary-data",
-            await File.ReadAllTextAsync(Path.Combine(destDir, SheathPaths.CoreExecutableName), ct));
-        Assert.Equal("cronet-lib", await File.ReadAllTextAsync(Path.Combine(destDir, "libcronet.so"), ct));
-        Assert.Equal("mit-license", await File.ReadAllTextAsync(Path.Combine(destDir, "LICENSE"), ct));
+        Assert.Equal(
+            "mz-sing-box-binary",
+            await File.ReadAllTextAsync(Path.Combine(destDir, SheathPaths.CoreExecutableName), ct)
+        );
+        Assert.Equal(
+            "gpl-v3-license",
+            await File.ReadAllTextAsync(Path.Combine(destDir, "LICENSE"), ct)
+        );
+    }
 
-        AssertExtractedUnixPermissions(destDir, SheathPaths.CoreExecutableName, "libcronet.so", "LICENSE");
+    [Fact]
+    public async Task ExtractAllAsync_WindowsZipWithBackslashSeparators_ExtractsAndFlattensCleanly()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string archivePath = Path.Combine(_tempRoot, "sing-box-1.14.9-windows-arm64.zip");
+        string destDir = Path.Combine(_tempRoot, "out-win-backslash-zip");
+        const string outerDir = "sing-box-1.14.9-windows-arm64";
+
+        await CreateZipAsync(
+            archivePath,
+            [
+                new ZipFixtureEntry($"{outerDir}\\"),
+                new ZipFixtureEntry($"{outerDir}\\{SheathPaths.CoreExecutableName}", "arm64-binary"),
+                new ZipFixtureEntry($"{outerDir}\\LICENSE", "license-text"),
+            ],
+            ct
+        );
+
+        await ArchiveExtractor.ExtractAllAsync(archivePath, destDir, ct);
+
+        Assert.False(Directory.Exists(Path.Combine(destDir, outerDir)));
+        Assert.Equal(
+            "arm64-binary",
+            await File.ReadAllTextAsync(Path.Combine(destDir, SheathPaths.CoreExecutableName), ct)
+        );
+        Assert.Equal(
+            "license-text",
+            await File.ReadAllTextAsync(Path.Combine(destDir, "LICENSE"), ct)
+        );
     }
 
     [Theory]

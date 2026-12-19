@@ -5,6 +5,27 @@ namespace Sheath.Core;
 
 internal sealed class ProcessRunner : IProcessRunner
 {
+    internal static ProcessStartInfo BuildForegroundStartInfo(
+        string executablePath,
+        IReadOnlyList<string> arguments,
+        string workingDirectory
+    )
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = executablePath,
+            WorkingDirectory = workingDirectory,
+            UseShellExecute = false,
+        };
+
+        foreach (string arg in arguments)
+        {
+            startInfo.ArgumentList.Add(arg);
+        }
+
+        return startInfo;
+    }
+
     public async Task<ProcessResult> RunAsync(
         string programName,
         IReadOnlyList<string> arguments,
@@ -38,11 +59,14 @@ internal sealed class ProcessRunner : IProcessRunner
             throw new InvalidOperationException($"Cannot execute outer program: {programName}");
         }
 
-        Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(ct);
-        Task<string> stderrTask = process.StandardError.ReadToEndAsync(ct);
+        Task<string>? stdoutTask = null;
+        Task<string>? stderrTask = null;
 
         try
         {
+            stdoutTask = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
+            stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
+
             await process.WaitForExitAsync(ct);
             string[] outputs = await Task.WhenAll(stdoutTask, stderrTask);
             return new ProcessResult(process.ExitCode, outputs[0], outputs[1]);
@@ -63,11 +87,22 @@ internal sealed class ProcessRunner : IProcessRunner
 
             try
             {
-                await Task.WhenAll(stdoutTask, stderrTask);
+                await process.WaitForExitAsync(CancellationToken.None);
             }
-            catch (Exception ex) when (ex is OperationCanceledException or IOException)
+            catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
             {
-                // Drain output tasks to avoid unobserved exceptions on cancellation
+            }
+
+            if (stdoutTask is not null && stderrTask is not null)
+            {
+                try
+                {
+                    await Task.WhenAll(stdoutTask, stderrTask);
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or IOException)
+                {
+                    // Drain output tasks to avoid unobserved exceptions on cancellation
+                }
             }
 
             throw;

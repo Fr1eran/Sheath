@@ -55,8 +55,9 @@ public sealed class CoreManagerTests : IDisposable
         using var httpClient = new HttpClient(handler);
         var releaseClient = new GitHubReleaseClient(httpClient);
 
-        CoreInstallResult result = await manager.InstallAsync(releaseClient, "v1.14.1", ct: ct);
+        CoreInstallResult? result = await manager.TryActivateCachedInstallAsync("v1.14.1", ct);
 
+        Assert.NotNull(result);
         Assert.Equal(0, httpCalls);
         Assert.True(result.AlreadyCached);
         Assert.Equal("1.14.1", result.Version);
@@ -69,11 +70,6 @@ public sealed class CoreManagerTests : IDisposable
     [Fact]
     public async Task Install_RemoteRelease_DownloadsExtractsInspectsCommitsAndReportsProgress()
     {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         CancellationToken ct = TestContext.Current.CancellationToken;
         byte[] binBytes = "sing-box-1.14.9"u8.ToArray();
         (string assetName, byte[] archiveBytes, string archiveSha) =
@@ -118,8 +114,14 @@ public sealed class CoreManagerTests : IDisposable
         var reported = new List<DownloadProgress>();
         var progress = new SyncProgress<DownloadProgress>(reported.Add);
 
-        CoreInstallResult result = await manager.InstallAsync(
+        CoreInstallPlan plan = await manager.ResolveInstallReleaseAsync(
             releaseClient,
+            rawVersion: null,
+            ct: ct
+        );
+        CoreInstallResult result = await manager.ExecuteInstallAsync(
+            releaseClient,
+            plan,
             progress: progress,
             ct: ct
         );
@@ -239,23 +241,8 @@ public sealed class CoreManagerTests : IDisposable
             locator
         );
 
-    private async Task InstallDummyVersionAsync(string version, CancellationToken ct)
-    {
-        string binaryPath = _paths.GetCoreVersionBinaryPath(version);
-        Directory.CreateDirectory(Path.GetDirectoryName(binaryPath)!);
-        byte[] bytes = Encoding.UTF8.GetBytes($"dummy-{version}");
-        await File.WriteAllBytesAsync(binaryPath, bytes, ct);
-        if (!OperatingSystem.IsWindows())
-        {
-            File.SetUnixFileMode(
-                binaryPath,
-                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
-            );
-        }
-
-        string sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
-        await _coreStore.CommitInstallAsync(version, sha256, maxKeep: int.MaxValue, ct: ct);
-    }
+    private Task InstallDummyVersionAsync(string version, CancellationToken ct) =>
+        TestCoreSeeder.SeedManagedCoreAsync(_paths, version, $"dummy-{version}", ct: ct);
 
     private static async Task<(string AssetName, byte[] ArchiveBytes, string Sha256)> CreateArchiveAsync(
         string version,

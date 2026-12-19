@@ -25,7 +25,7 @@ internal sealed record ServiceStatusInfo(
     string UnitFileState,
     int? MainPid,
     string? ActiveEnterTimestamp,
-    int RestartCount = 0
+    int? RestartCount = null
 );
 
 internal interface IServicePlatform

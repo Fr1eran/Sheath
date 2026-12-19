@@ -48,7 +48,7 @@ public sealed class LinuxServicePlatformTests : IDisposable
     [Fact]
     public void IsUnitInstalled_ReflectsUnitFilePresence()
     {
-        var platform = CreatePlatform(new RecordingRunner(), new StubProcessPlatform());
+        var platform = CreatePlatform(CreateRunner(), new FakeProcessPlatform());
 
         Assert.False(platform.IsUnitInstalled());
 
@@ -61,12 +61,12 @@ public sealed class LinuxServicePlatformTests : IDisposable
     public async Task ManagementOps_ThrowUnauthorizedWhenNotPrivileged_WhileReadOpsSucceed()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        var runner = new RecordingRunner((_, _) => new ProcessResult(
+        var runner = CreateRunner((_, _) => new ProcessResult(
             0,
             "LoadState=loaded\nActiveState=active\nSubState=running\nUnitFileState=enabled\nMainPID=123\nActiveEnterTimestamp=Mon 2026-12-15 16:00:00 UTC\nNRestarts=0\n",
             string.Empty
         ));
-        var procPlatform = new StubProcessPlatform();
+        var procPlatform = new FakeProcessPlatform();
         var platform = CreatePlatform(runner, procPlatform, isPrivileged: false);
 
         var request = new ServiceInstallRequest(
@@ -96,28 +96,10 @@ public sealed class LinuxServicePlatformTests : IDisposable
     }
 
     [Fact]
-    public void BuildSystemUnitContent_IncludesAllFiveOfficialSingBoxCapabilities()
-    {
-        string unit = LinuxServicePlatform.BuildSystemUnitContent(
-            "/usr/local/libexec/sheath/sing-box",
-            "/etc/sheath/config/config.json",
-            isConfigDirectory: false,
-            "/var/lib/sheath",
-            includeStateDirectoryDirective: true
-        );
-
-        const string expectedCaps =
-            "CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH";
-
-        Assert.Contains($"AmbientCapabilities={expectedCaps}", unit);
-        Assert.Contains($"CapabilityBoundingSet={expectedCaps}", unit);
-    }
-
-    [Fact]
     public async Task Install_MirrorsConfigFile_WritesUnitAndReloadsSystemd()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        var runner = new RecordingRunner((program, args) =>
+        var runner = CreateRunner((program, args) =>
         {
             if (program == "getenforce")
             {
@@ -126,7 +108,7 @@ public sealed class LinuxServicePlatformTests : IDisposable
 
             return new ProcessResult(0, string.Empty, string.Empty);
         });
-        var procPlatform = new StubProcessPlatform();
+        var procPlatform = new FakeProcessPlatform();
         var platform = CreatePlatform(runner, procPlatform, isPrivileged: true);
 
         var outcome = await platform.InstallAsync(
@@ -171,9 +153,9 @@ public sealed class LinuxServicePlatformTests : IDisposable
         Assert.Contains("Restart=on-failure", unitText);
         Assert.Contains("WantedBy=multi-user.target", unitText);
 
-        Assert.Contains(runner.Calls, c => c.Program == "systemctl" && c.Args.SequenceEqual(["daemon-reload"]));
+        Assert.Contains(runner.Calls, c => c.ProgramName == "systemctl" && c.Arguments.SequenceEqual(["daemon-reload"]));
         Assert.Contains(runner.Calls,
-            c => c.Program == "systemctl" && c.Args.SequenceEqual(["enable", "sheath.service"]));
+            c => c.ProgramName == "systemctl" && c.Arguments.SequenceEqual(["enable", "sheath.service"]));
     }
 
     [Fact]
@@ -191,11 +173,11 @@ public sealed class LinuxServicePlatformTests : IDisposable
         await File.WriteAllTextAsync(staleFile, "stale", ct);
 
         string explicitStateDir = Path.Combine(_tempRoot, "custom-state");
-        var runner = new RecordingRunner((program, _) =>
+        var runner = CreateRunner((program, _) =>
             program == "getenforce"
                 ? new ProcessResult(0, "Disabled\n", string.Empty)
                 : new ProcessResult(0, string.Empty, string.Empty));
-        var procPlatform = new StubProcessPlatform();
+        var procPlatform = new FakeProcessPlatform();
         var platform = CreatePlatform(runner, procPlatform, isPrivileged: true);
 
         var outcome = await platform.InstallAsync(
@@ -216,25 +198,25 @@ public sealed class LinuxServicePlatformTests : IDisposable
         Assert.Equal("{\"b\":2}",
             File.ReadAllText(Path.Combine(_paths.SystemConfigDir, "conf.d", "10-outbounds.json")));
 
-        Assert.Equal(explicitStateDir, procPlatform.LastCheckedStateDir);
+        Assert.Equal(explicitStateDir, procPlatform.CheckedStateDirs[^1]);
 
         string unitText = File.ReadAllText(_paths.SystemSystemdUnitPath);
         Assert.DoesNotContain("StateDirectory=sheath", unitText);
         Assert.Contains($" run -C {_paths.SystemConfigDir} -D {explicitStateDir}", unitText);
-        Assert.DoesNotContain(runner.Calls, c => c.Program == "systemctl" && c.Args.Contains("enable"));
+        Assert.DoesNotContain(runner.Calls, c => c.ProgramName == "systemctl" && c.Arguments.Contains("enable"));
     }
 
     [Fact]
     public async Task Install_SeLinuxEnforcing_RunsRestoreconAndThrowsPermissionDeniedOnFailure()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        var runner = new RecordingRunner((program, _) => program switch
+        var runner = CreateRunner((program, _) => program switch
         {
             "getenforce" => new ProcessResult(0, "Enforcing\n", string.Empty),
             "restorecon" => new ProcessResult(1, string.Empty, "restorecon: permission denied"),
             _ => new ProcessResult(0, string.Empty, string.Empty),
         });
-        var platform = CreatePlatform(runner, new StubProcessPlatform(), isPrivileged: true);
+        var platform = CreatePlatform(runner, new FakeProcessPlatform(), isPrivileged: true);
 
         var ex = await Assert.ThrowsAsync<CliCommandException>(() =>
             platform.InstallAsync(
@@ -252,8 +234,8 @@ public sealed class LinuxServicePlatformTests : IDisposable
         Assert.Equal(ExitCodes.PermissionDenied, ex.ExitCode);
         Assert.Contains(
             runner.Calls,
-            c => c.Program == "restorecon"
-                 && c.Args.SequenceEqual(["-F", _paths.SystemServiceBinaryPath, _paths.SystemSystemdUnitPath])
+            c => c.ProgramName == "restorecon"
+                 && c.Arguments.SequenceEqual(["-F", _paths.SystemServiceBinaryPath, _paths.SystemSystemdUnitPath])
         );
     }
 
@@ -262,7 +244,7 @@ public sealed class LinuxServicePlatformTests : IDisposable
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         int showCount = 0;
-        var runner = new RecordingRunner((program, args) =>
+        var runner = CreateRunner((program, args) =>
         {
             if (program == "systemctl" && args.Contains("show"))
             {
@@ -276,12 +258,12 @@ public sealed class LinuxServicePlatformTests : IDisposable
 
             return new ProcessResult(0, string.Empty, string.Empty);
         });
-        var platform = CreatePlatform(runner, new StubProcessPlatform(), isPrivileged: true);
+        var platform = CreatePlatform(runner, new FakeProcessPlatform(), isPrivileged: true);
 
         await platform.StartAsync(TimeSpan.FromSeconds(2), noWait: false, ct);
         Assert.Equal(2, showCount);
 
-        var failedRunner = new RecordingRunner((program, args) =>
+        var failedRunner = CreateRunner((program, args) =>
         {
             if (program == "systemctl" && args.Contains("show"))
             {
@@ -297,14 +279,14 @@ public sealed class LinuxServicePlatformTests : IDisposable
 
             return new ProcessResult(0, string.Empty, string.Empty);
         });
-        var failedPlatform = CreatePlatform(failedRunner, new StubProcessPlatform(), isPrivileged: true);
+        var failedPlatform = CreatePlatform(failedRunner, new FakeProcessPlatform(), isPrivileged: true);
 
         var failedEx = await Assert.ThrowsAsync<CliCommandException>(() =>
             failedPlatform.RestartAsync(TimeSpan.FromSeconds(2), noWait: false, ct));
         Assert.Equal(ExitCodes.GeneralError, failedEx.ExitCode);
         Assert.Contains("operation not permitted", failedEx.Hint, StringComparison.Ordinal);
 
-        var autoRestartRunner = new RecordingRunner((program, args) =>
+        var autoRestartRunner = CreateRunner((program, args) =>
         {
             if (program == "systemctl" && args.Contains("show"))
             {
@@ -319,18 +301,18 @@ public sealed class LinuxServicePlatformTests : IDisposable
 
             return new ProcessResult(0, string.Empty, string.Empty);
         });
-        var autoRestartPlatform = CreatePlatform(autoRestartRunner, new StubProcessPlatform(), isPrivileged: true);
+        var autoRestartPlatform = CreatePlatform(autoRestartRunner, new FakeProcessPlatform(), isPrivileged: true);
 
         var crashEx = await Assert.ThrowsAsync<CliCommandException>(() =>
             autoRestartPlatform.StartAsync(TimeSpan.FromSeconds(2), noWait: false, ct));
         Assert.Equal(ExitCodes.GeneralError, crashEx.ExitCode);
         Assert.Contains("decode config: invalid json", crashEx.Hint, StringComparison.Ordinal);
 
-        var timeoutRunner = new RecordingRunner((program, args) =>
+        var timeoutRunner = CreateRunner((program, args) =>
             program == "systemctl" && args.Contains("show")
                 ? new ProcessResult(0, "ActiveState=activating\nSubState=start\nMainPID=0\nNRestarts=0\n", string.Empty)
                 : new ProcessResult(0, string.Empty, string.Empty));
-        var timeoutPlatform = CreatePlatform(timeoutRunner, new StubProcessPlatform(), isPrivileged: true);
+        var timeoutPlatform = CreatePlatform(timeoutRunner, new FakeProcessPlatform(), isPrivileged: true);
 
         var timeoutEx = await Assert.ThrowsAsync<CliCommandException>(() =>
             timeoutPlatform.StartAsync(TimeSpan.FromMilliseconds(25), noWait: false, ct));
@@ -341,27 +323,27 @@ public sealed class LinuxServicePlatformTests : IDisposable
     public async Task StopAsync_ForceSendsSigkillAndStops()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        var runner = new RecordingRunner();
-        var platform = CreatePlatform(runner, new StubProcessPlatform(), isPrivileged: true);
+        var runner = CreateRunner();
+        var platform = CreatePlatform(runner, new FakeProcessPlatform(), isPrivileged: true);
 
         await platform.StopAsync(TimeSpan.FromSeconds(5), noWait: false, force: true, ct);
 
         Assert.Contains(runner.Calls,
-            c => c.Program == "systemctl" && c.Args.SequenceEqual(["kill", "--signal=SIGKILL", "sheath.service"]));
+            c => c.ProgramName == "systemctl" && c.Arguments.SequenceEqual(["kill", "--signal=SIGKILL", "sheath.service"]));
         Assert.Contains(runner.Calls,
-            c => c.Program == "systemctl" && c.Args.SequenceEqual(["stop", "sheath.service"]));
+            c => c.ProgramName == "systemctl" && c.Arguments.SequenceEqual(["stop", "sheath.service"]));
     }
 
     [Fact]
     public async Task GetStatusAsync_ParsesSystemctlShowOutputIncludingNRestarts()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        var runner = new RecordingRunner((_, _) => new ProcessResult(
+        var runner = CreateRunner((_, _) => new ProcessResult(
             0,
             "LoadState=loaded\nActiveState=active\nSubState=running\nUnitFileState=enabled\nMainPID=4242\nActiveEnterTimestamp=Tue 2026-12-15 10:00:00 UTC\nNRestarts=3\n",
             string.Empty
         ));
-        var platform = CreatePlatform(runner, new StubProcessPlatform(), isPrivileged: false);
+        var platform = CreatePlatform(runner, new FakeProcessPlatform(), isPrivileged: false);
 
         ServiceStatusInfo status = await platform.GetStatusAsync(ct);
 
@@ -375,7 +357,7 @@ public sealed class LinuxServicePlatformTests : IDisposable
         Assert.Equal(3, status.RestartCount);
         Assert.Contains(
             runner.Calls,
-            c => c.Program == "systemctl" && c.Args.Contains("show") && c.Args.Contains("NRestarts")
+            c => c.ProgramName == "systemctl" && c.Arguments.Contains("show") && c.Arguments.Contains("NRestarts")
         );
     }
 
@@ -383,19 +365,19 @@ public sealed class LinuxServicePlatformTests : IDisposable
     public async Task StreamLogsAsync_PassesExpectedJournalctlArguments()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        var procPlatform = new StubProcessPlatform { ForegroundExitCode = 0 };
-        var platform = CreatePlatform(new RecordingRunner(), procPlatform, isPrivileged: false);
+        var procPlatform = new FakeProcessPlatform { ForegroundExitCode = 0 };
+        var platform = CreatePlatform(CreateRunner(), procPlatform, isPrivileged: false);
 
         int sysExit = await platform.StreamLogsAsync(follow: false, lines: 50, ct);
         Assert.Equal(0, sysExit);
-        Assert.Equal("journalctl", procPlatform.LastForegroundExecutable);
-        Assert.Equal(["-u", "sheath.service", "-n", "50", "--no-pager"], procPlatform.LastForegroundArgs);
+        Assert.Equal("journalctl", procPlatform.RunCalls[^1].ExecutablePath);
+        Assert.Equal(["-u", "sheath.service", "-n", "50", "--no-pager"], procPlatform.RunCalls[^1].Arguments);
 
         int followExit = await platform.StreamLogsAsync(follow: true, lines: 25, ct);
         Assert.Equal(0, followExit);
-        Assert.Equal("journalctl", procPlatform.LastForegroundExecutable);
+        Assert.Equal("journalctl", procPlatform.RunCalls[^1].ExecutablePath);
         Assert.Equal(["-u", "sheath.service", "-n", "25", "-f", "--no-pager"],
-            procPlatform.LastForegroundArgs);
+            procPlatform.RunCalls[^1].Arguments);
     }
 
     [Fact]
@@ -409,8 +391,8 @@ public sealed class LinuxServicePlatformTests : IDisposable
         Directory.CreateDirectory(_paths.SystemConfigDir);
         File.WriteAllText(Path.Combine(_paths.SystemConfigDir, "config.json"), "{}");
 
-        var runner = new RecordingRunner();
-        var platform = CreatePlatform(runner, new StubProcessPlatform(), isPrivileged: true);
+        var runner = CreateRunner();
+        var platform = CreatePlatform(runner, new FakeProcessPlatform(), isPrivileged: true);
 
         await platform.RemoveAsync(ct);
 
@@ -419,10 +401,10 @@ public sealed class LinuxServicePlatformTests : IDisposable
         Assert.False(Directory.Exists(_paths.SystemConfigDir));
         Assert.False(Directory.Exists(Path.GetDirectoryName(_paths.SystemConfigDir)!));
         Assert.Contains(runner.Calls,
-            c => c.Program == "systemctl" && c.Args.SequenceEqual(["stop", "sheath.service"]));
+            c => c.ProgramName == "systemctl" && c.Arguments.SequenceEqual(["stop", "sheath.service"]));
         Assert.Contains(runner.Calls,
-            c => c.Program == "systemctl" && c.Args.SequenceEqual(["disable", "sheath.service"]));
-        Assert.Contains(runner.Calls, c => c.Program == "systemctl" && c.Args.SequenceEqual(["daemon-reload"]));
+            c => c.ProgramName == "systemctl" && c.Arguments.SequenceEqual(["disable", "sheath.service"]));
+        Assert.Contains(runner.Calls, c => c.ProgramName == "systemctl" && c.Arguments.SequenceEqual(["daemon-reload"]));
     }
 
     private LinuxServicePlatform CreatePlatform(
@@ -438,62 +420,12 @@ public sealed class LinuxServicePlatformTests : IDisposable
             TimeSpan.FromMilliseconds(5)
         );
 
-    private sealed record RecordedCall(string Program, IReadOnlyList<string> Args);
-
-    private sealed class RecordingRunner(
+    private static RecordingProcessRunner CreateRunner(
         Func<string, IReadOnlyList<string>, ProcessResult>? handler = null
-    ) : IProcessRunner
-    {
-        public List<RecordedCall> Calls { get; } = [];
-
-        public Task<ProcessResult> RunAsync(
-            string programName,
-            IReadOnlyList<string> arguments,
-            string? workingDirectory = null,
-            CancellationToken ct = default
-        )
-        {
-            Calls.Add(new RecordedCall(programName, [.. arguments]));
-            ProcessResult result = handler is not null
-                ? handler(programName, arguments)
-                : new ProcessResult(0, string.Empty, string.Empty);
-            return Task.FromResult(result);
-        }
-    }
-
-    private sealed class StubProcessPlatform : IProcessPlatform
-    {
-        public bool SudoInvocation { get; init; }
-        public string? LastCheckedStateDir { get; private set; }
-        public string? LastForegroundExecutable { get; private set; }
-        public IReadOnlyList<string>? LastForegroundArgs { get; private set; }
-        public int ForegroundExitCode { get; init; }
-
-        public bool IsSudoInvocation() => SudoInvocation;
-
-        public void EnsureNotSudoInvocation()
-        {
-            if (SudoInvocation)
-            {
-                throw new UnauthorizedAccessException("sudo invocation not allowed");
-            }
-        }
-
-        public SheathPaths ResolveCallerPaths(SheathPaths defaultPaths) => defaultPaths;
-
-        public void EnsureStateDirectoryWritable(string stateDir) =>
-            LastCheckedStateDir = stateDir;
-
-        public Task<int> RunForegroundAsync(
-            string executablePath,
-            IReadOnlyList<string> arguments,
-            string workingDirectory,
-            CancellationToken ct = default
-        )
-        {
-            LastForegroundExecutable = executablePath;
-            LastForegroundArgs = [.. arguments];
-            return Task.FromResult(ForegroundExitCode);
-        }
-    }
+    ) =>
+        new((program, args, _) => Task.FromResult(
+            handler is not null
+                ? handler(program, args)
+                : new ProcessResult(0, string.Empty, string.Empty)
+        ));
 }

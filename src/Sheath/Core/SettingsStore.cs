@@ -14,7 +14,7 @@ internal sealed class SettingsStore(SheathPaths paths)
             return new SheathSettingsDto();
         }
 
-        await using var stream = File.OpenRead(paths.SettingsFilePath);
+        await using var stream = StoreHelper.OpenReadAsync(paths.SettingsFilePath);
         var settings = await JsonSerializer.DeserializeAsync(
             stream,
             SheathJsonContext.Default.SheathSettingsDto,
@@ -35,15 +35,12 @@ internal sealed class SettingsStore(SheathPaths paths)
         return settings;
     }
 
-    public Task SetPreferSystemCoreAsync(
+    public async Task SetPreferSystemCoreAsync(
         bool preferSystemCore,
-        CancellationToken ct = default) =>
-        UpdateAsync(settings => settings.PreferSystemCore = preferSystemCore, ct);
-
-    private async Task UpdateAsync(Action<SheathSettingsDto> mutate, CancellationToken ct)
+        CancellationToken ct = default)
     {
         var settings = await LoadAsync(ct);
-        mutate(settings);
+        settings.PreferSystemCore = preferSystemCore;
         await StoreHelper.SaveJsonAsync(
             paths.SettingsFilePath,
             settings,

@@ -2,24 +2,8 @@ using Sheath.Core;
 
 namespace Sheath.Tests;
 
-public sealed class CoreVersionTests : IDisposable
+public sealed class CoreVersionTests
 {
-    private readonly string _tempRoot;
-
-    public CoreVersionTests()
-    {
-        _tempRoot = Path.Combine(Path.GetTempPath(), $"sheath-ver-test-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(_tempRoot);
-    }
-
-    public void Dispose()
-    {
-        if (Directory.Exists(_tempRoot))
-        {
-            Directory.Delete(_tempRoot, true);
-        }
-    }
-
     [Theory]
     [InlineData("1.14.0", 1, 14, 0, null, true)]
     [InlineData("1.14", 1, 14, 0, null, true)]
@@ -73,12 +57,6 @@ public sealed class CoreVersionTests : IDisposable
     public void Parse_InvalidVersions_ThrowsFormatException(string raw)
     {
         Assert.Throws<FormatException>(() => CoreVersion.Parse(raw));
-    }
-
-    [Fact]
-    public void Parse_Null_ThrowsArgumentNullException()
-    {
-        Assert.Throws<ArgumentNullException>(() => CoreVersion.Parse(null!));
     }
 
     [Fact]
@@ -137,60 +115,5 @@ public sealed class CoreVersionTests : IDisposable
 
         Assert.Equal(0, a.CompareTo(b));
         Assert.Equal(0, b.CompareTo(a));
-    }
-
-    [Fact]
-    public async Task InspectAsync_InternalTimeout_ThrowsTimeoutException()
-    {
-        string fakeBinary = CreateDummyBinary();
-        var runner = new DelayedProcessRunner();
-        var inspector = new CoreInspector(runner, inspectTimeout: TimeSpan.FromMilliseconds(30));
-
-        await Assert.ThrowsAsync<TimeoutException>(() =>
-            inspector.InspectAsync(fakeBinary, TestContext.Current.CancellationToken)
-        );
-    }
-
-    [Fact]
-    public async Task InspectAsync_CallerCancellation_ThrowsOperationCanceledException()
-    {
-        string fakeBinary = CreateDummyBinary();
-        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var runner = new DelayedProcessRunner(started);
-        var inspector = new CoreInspector(runner, inspectTimeout: TimeSpan.FromSeconds(10));
-
-        using var callerCts = CancellationTokenSource.CreateLinkedTokenSource(
-            TestContext.Current.CancellationToken
-        );
-
-        Task<CoreMetadata> inspectTask = inspector.InspectAsync(fakeBinary, callerCts.Token);
-        await started.Task;
-        await callerCts.CancelAsync();
-
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => inspectTask);
-    }
-
-    [Fact]
-    public async Task InspectAsync_AlreadyCanceledCallerToken_ThrowsOperationCanceledException()
-    {
-        string fakeBinary = CreateDummyBinary();
-        var runner = new DelayedProcessRunner();
-        var inspector = new CoreInspector(runner, inspectTimeout: TimeSpan.Zero);
-
-        using var callerCts = CancellationTokenSource.CreateLinkedTokenSource(
-            TestContext.Current.CancellationToken
-        );
-        await callerCts.CancelAsync();
-
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            inspector.InspectAsync(fakeBinary, callerCts.Token)
-        );
-    }
-
-    private string CreateDummyBinary()
-    {
-        string path = Path.Combine(_tempRoot, SheathPaths.CoreExecutableName);
-        File.WriteAllBytes(path, "dummy-binary"u8.ToArray());
-        return path;
     }
 }

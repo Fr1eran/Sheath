@@ -25,40 +25,25 @@ public sealed class GitHubReleaseClientTests : IDisposable
         }
     }
 
-    [Fact]
-    public void ResolveGitHubToken_PrefersGitHubTokenOverGhToken()
+    [Theory]
+    [InlineData("  primary-token  ", "secondary-token", "primary-token")]
+    [InlineData("   ", "  fallback-token\t", "fallback-token")]
+    [InlineData(null, null, null)]
+    public void ResolveGitHubToken_AppliesPrecedenceAndTrimming(
+        string? githubToken,
+        string? ghToken,
+        string? expected
+    )
     {
         var env = new Dictionary<string, string?>
         {
-            ["GITHUB_TOKEN"] = "  primary-token  ",
-            ["GH_TOKEN"] = "secondary-token"
+            ["GITHUB_TOKEN"] = githubToken,
+            ["GH_TOKEN"] = ghToken
         };
 
         string? token = GitHubReleaseClient.ResolveGitHubToken(name => env.GetValueOrDefault(name));
 
-        Assert.Equal("primary-token", token);
-    }
-
-    [Fact]
-    public void ResolveGitHubToken_FallsBackToGhToken_WhenGitHubTokenUnsetOrWhitespace()
-    {
-        var env = new Dictionary<string, string?>
-        {
-            ["GITHUB_TOKEN"] = "   ",
-            ["GH_TOKEN"] = "  fallback-token\t"
-        };
-
-        string? token = GitHubReleaseClient.ResolveGitHubToken(name => env.GetValueOrDefault(name));
-
-        Assert.Equal("fallback-token", token);
-    }
-
-    [Fact]
-    public void ResolveGitHubToken_ReturnsNull_WhenBothUnset()
-    {
-        string? token = GitHubReleaseClient.ResolveGitHubToken(_ => null);
-
-        Assert.Null(token);
+        Assert.Equal(expected, token);
     }
 
     [Theory]
@@ -76,18 +61,6 @@ public sealed class GitHubReleaseClientTests : IDisposable
             GitHubReleaseClient.ResolveGitHubToken(name => env.GetValueOrDefault(name)));
 
         Assert.Contains(variableName, ex.Message, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void CreateHttpClient_ConfiguresHeadersWithoutAuthorization()
-    {
-        using HttpClient client = GitHubReleaseClient.CreateHttpClient();
-
-        Assert.Null(client.DefaultRequestHeaders.Authorization);
-        Assert.NotEmpty(client.DefaultRequestHeaders.UserAgent);
-        Assert.Contains(
-            client.DefaultRequestHeaders.Accept,
-            h => string.Equals(h.MediaType, "application/vnd.github+json", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]

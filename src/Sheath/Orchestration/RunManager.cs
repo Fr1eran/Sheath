@@ -18,8 +18,8 @@ internal sealed record RunResult(
 
 internal sealed class RunManager(
     SheathPaths paths,
-    CoreBinaryResolver coreBinaryResolver,
-    IProcessPlatform processPlatform
+    IProcessPlatform processPlatform,
+    CoreLocator? coreLocator = null
 )
 {
     private const UnixFileMode StateDirMode =
@@ -27,8 +27,6 @@ internal sealed class RunManager(
 
     public async Task<RunResult> RunAsync(RunRequest request, CancellationToken ct = default)
     {
-        ArgumentNullException.ThrowIfNull(request);
-
         bool isSudoInvocation = processPlatform.IsSudoInvocation();
         if (!isSudoInvocation)
         {
@@ -46,11 +44,15 @@ internal sealed class RunManager(
             ? processPlatform.ResolveCallerPaths(paths)
             : paths;
 
-        CoreBinaryResolver effectiveResolver = isSudoInvocation && !ReferenceEquals(effectiveCorePaths, paths)
-            ? new CoreBinaryResolver(effectiveCorePaths)
-            : coreBinaryResolver;
+        CoreLocator? effectiveLocator = ReferenceEquals(effectiveCorePaths, paths)
+            ? coreLocator
+            : null;
 
-        ResolvedCoreBinary coreBinary = await effectiveResolver.ResolveAsync(ct: ct);
+        ResolvedCoreBinary coreBinary = await CoreBinaryResolver.ResolveAsync(
+            effectiveCorePaths,
+            effectiveLocator,
+            ct: ct
+        );
 
         string? tempWorkingDir = null;
         string workingDirectory;
@@ -90,21 +92,14 @@ internal sealed class RunManager(
         }
         finally
         {
-            if (tempWorkingDir is not null && Directory.Exists(tempWorkingDir))
+            if (tempWorkingDir is not null)
             {
-                try
-                {
-                    Directory.Delete(tempWorkingDir, recursive: true);
-                }
-                catch
-                {
-                    // Best-effort cleanup of temporary working directory
-                }
+                StoreHelper.TryDeleteDirectory(tempWorkingDir);
             }
         }
     }
 
-    private static (string Path, bool IsDirectory) ResolveConfig(
+    internal static (string Path, bool IsDirectory) ResolveConfig(
         string? configFilePath,
         string? configDirectoryPath
     )

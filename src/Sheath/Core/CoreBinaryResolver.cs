@@ -6,12 +6,11 @@ internal sealed record ResolvedCoreBinary(
     string? Version = null
 );
 
-internal sealed class CoreBinaryResolver(
-    SheathPaths paths,
-    CoreLocator? coreLocator = null
-)
+internal static class CoreBinaryResolver
 {
-    public async Task<ResolvedCoreBinary> ResolveAsync(
+    public static async Task<ResolvedCoreBinary> ResolveAsync(
+        SheathPaths paths,
+        CoreLocator? coreLocator = null,
         bool verifyIntegrity = false,
         CancellationToken ct = default
     )
@@ -19,17 +18,7 @@ internal sealed class CoreBinaryResolver(
         var settings = await new SettingsStore(paths).LoadAsync(ct);
         var coreStore = new CoreStore(paths);
         var manifest = await coreStore.LoadManifestAsync(ct);
-        return await ResolveAsync(settings, coreStore, manifest, verifyIntegrity, ct);
-    }
 
-    public async Task<ResolvedCoreBinary> ResolveAsync(
-        SheathSettingsDto settings,
-        CoreStore coreStore,
-        CoreManifestDto manifest,
-        bool verifyIntegrity = false,
-        CancellationToken ct = default
-    )
-    {
         LocatedCore located =
             (coreLocator ?? new CoreLocator(paths)).Locate(
                 manifest.CurrentVersion,

@@ -23,11 +23,9 @@ internal static class CoreCommand
 
     private static Command BuildInstallCommand(SheathRuntime runtime)
     {
-        var versionArg = new Argument<string?>("version")
-        {
-            Arity = ArgumentArity.ZeroOrOne,
-            Description = "Specific sing-box version to install (defaults to latest)"
-        };
+        var versionArg = CreateOptionalNonEmptyArgument(
+            "version",
+            "Specific sing-box version to install (defaults to latest)");
         var preOption = new Option<bool>("--pre")
         {
             Description = "Allow installing the latest prerelease instead of stable"
@@ -36,6 +34,13 @@ internal static class CoreCommand
         {
             Description = "Override the GitHub download mirror URL for this command"
         };
+        mirrorOption.Validators.Add(result =>
+        {
+            if (result.Tokens.Count > 0 && string.IsNullOrWhiteSpace(result.Tokens[0].Value))
+            {
+                result.AddError($"Option '{mirrorOption.Name}' cannot be empty.");
+            }
+        });
         var noMirrorOption = new Option<bool>("--no-mirror")
         {
             Description = "Bypass configured mirror and download directly from github.com"
@@ -49,16 +54,24 @@ internal static class CoreCommand
             noMirrorOption,
         };
 
+        command.Validators.Add(result =>
+        {
+            if (result.GetValue(noMirrorOption) && result.GetResult(mirrorOption) is not null)
+            {
+                result.AddError("Cannot specify both '--mirror' and '--no-mirror'.");
+            }
+        });
+
         command.SetAction(async (parseResult, token) =>
         {
             runtime.ProcessPlatform.EnsureNotSudoInvocation();
 
             bool prerelease = parseResult.GetValue(preOption);
-            string? rawVersion = CliParsing.GetOptionalNonEmptyArgument(parseResult, versionArg);
-            string? mirror = CliParsing.GetOptionalNonEmptyOption(parseResult, mirrorOption);
+            string? rawVersion = parseResult.GetValue(versionArg)?.Trim();
+            string? mirror = parseResult.GetValue(mirrorOption)?.Trim();
             bool noMirror = parseResult.GetValue(noMirrorOption);
 
-            CoreManager manager = CreateManager(runtime);
+            CoreManager manager = runtime.CreateCoreManager();
 
             CoreInstallResult? cachedResult = await manager.TryActivateCachedInstallAsync(
                 rawVersion,
@@ -69,47 +82,56 @@ internal static class CoreCommand
                 return ExitCodes.Success;
             }
 
-            using HttpClient httpClient = runtime.GitHubHttpClientFactory();
-            var releaseClient = new GitHubReleaseClient(httpClient, runtime.TokenResolver());
-
-            string statusMessage = rawVersion is not null
-                ? $"Fetching release {CoreManager.NormalizeVersion(rawVersion)}..."
-                : "Fetching latest release...";
-
-            CoreInstallPlan plan = await runtime.Output.RunStatusAsync(
-                statusMessage,
-                (_, innerCt) => manager.ResolveInstallReleaseAsync(
-                    releaseClient,
-                    rawVersion,
-                    prerelease,
-                    mirror,
-                    noMirror,
-                    innerCt),
-                token);
-
-            CoreInstallResult result;
-            if (plan.AlreadyCached)
+            HttpClient? ownedHttpClient = runtime.GitHubHttpClientFactory?.Invoke();
+            try
             {
-                result = await manager.ExecuteInstallAsync(releaseClient, plan, progress: null, token);
-            }
-            else
-            {
-                result = null!;
-                await runtime.Output.RunProgressAsync(
-                    $"Downloading {plan.Asset.AssetName}...",
-                    async (progress, innerCt) =>
-                    {
-                        result = await manager.ExecuteInstallAsync(
-                            releaseClient,
-                            plan,
-                            new DirectDownloadProgress(progress),
-                            innerCt);
-                    },
+                var releaseClient = new GitHubReleaseClient(
+                    ownedHttpClient ?? GitHubReleaseClient.SharedHttpClient,
+                    runtime.TokenResolver());
+
+                string statusMessage = rawVersion is not null
+                    ? $"Fetching release {CoreManager.NormalizeVersion(rawVersion)}..."
+                    : "Fetching latest release...";
+
+                CoreInstallPlan plan = await runtime.Output.RunStatusAsync(
+                    statusMessage,
+                    (_, innerCt) => manager.ResolveInstallReleaseAsync(
+                        releaseClient,
+                        rawVersion,
+                        prerelease,
+                        mirror,
+                        noMirror,
+                        innerCt),
                     token);
-            }
 
-            ReportInstallActivation(runtime.Output, result);
-            return ExitCodes.Success;
+                CoreInstallResult result;
+                if (plan.AlreadyCached)
+                {
+                    result = await manager.ExecuteInstallAsync(releaseClient, plan, progress: null, token);
+                }
+                else
+                {
+                    result = null!;
+                    await runtime.Output.RunProgressAsync(
+                        $"Downloading {plan.Asset.AssetName}...",
+                        async (progress, innerCt) =>
+                        {
+                            result = await manager.ExecuteInstallAsync(
+                                releaseClient,
+                                plan,
+                                progress,
+                                innerCt);
+                        },
+                        token);
+                }
+
+                ReportInstallActivation(runtime.Output, result);
+                return ExitCodes.Success;
+            }
+            finally
+            {
+                ownedHttpClient?.Dispose();
+            }
         });
 
         return command;
@@ -123,7 +145,7 @@ internal static class CoreCommand
         {
             runtime.ProcessPlatform.EnsureNotSudoInvocation();
 
-            CoreListResult result = await CreateManager(runtime).ListAsync(token);
+            CoreListResult result = await runtime.CreateCoreManager().ListAsync(token);
 
             if (result.Entries.Count > 0)
             {
@@ -182,11 +204,9 @@ internal static class CoreCommand
 
     private static Command BuildUseCommand(SheathRuntime runtime)
     {
-        var versionArg = new Argument<string?>("version")
-        {
-            Arity = ArgumentArity.ZeroOrOne,
-            Description = "Installed sing-box version to activate"
-        };
+        var versionArg = CreateOptionalNonEmptyArgument(
+            "version",
+            "Installed sing-box version to activate");
         var previousOption = new Option<bool>("--previous")
         {
             Description = "Switch back to the previous installed version"
@@ -203,36 +223,38 @@ internal static class CoreCommand
             systemOption,
         };
 
-        command.SetAction(async (parseResult, token) =>
+        command.Validators.Add(result =>
         {
-            runtime.ProcessPlatform.EnsureNotSudoInvocation();
-
-            string? rawVersion = CliParsing.GetOptionalNonEmptyArgument(parseResult, versionArg);
-            bool previous = parseResult.GetValue(previousOption);
-            bool system = parseResult.GetValue(systemOption);
+            bool hasVersion = result.GetResult(versionArg) is { Tokens.Count: > 0 };
+            bool previous = result.GetValue(previousOption);
+            bool system = result.GetValue(systemOption);
 
             int selectorCount =
-                (rawVersion is not null ? 1 : 0)
+                (hasVersion ? 1 : 0)
                 + (previous ? 1 : 0)
                 + (system ? 1 : 0);
 
             if (selectorCount == 0)
             {
-                throw new CliCommandException(
-                    ExitCodes.InvalidArguments,
-                    "Missing target for 'sheath core use'.",
-                    "Specify '<version>', '--previous', or '--system'.");
+                result.AddError(
+                    "Missing target for 'sheath core use'. Specify '<version>', '--previous', or '--system'.");
             }
-
-            if (selectorCount > 1)
+            else if (selectorCount > 1)
             {
-                throw new CliCommandException(
-                    ExitCodes.InvalidArguments,
-                    "Cannot combine '<version>', '--previous', or '--system'.",
-                    "Specify exactly one target for 'sheath core use'.");
+                result.AddError(
+                    "Cannot combine '<version>', '--previous', or '--system'. Specify exactly one target for 'sheath core use'.");
             }
+        });
 
-            CoreManager manager = CreateManager(runtime);
+        command.SetAction(async (parseResult, token) =>
+        {
+            runtime.ProcessPlatform.EnsureNotSudoInvocation();
+
+            string? rawVersion = parseResult.GetValue(versionArg)?.Trim();
+            bool previous = parseResult.GetValue(previousOption);
+            bool system = parseResult.GetValue(systemOption);
+
+            CoreManager manager = runtime.CreateCoreManager();
             CoreUseResult result = await manager.UseAsync(rawVersion, previous, system, token);
 
             if (system)
@@ -280,7 +302,7 @@ internal static class CoreCommand
             bool dryRun = parseResult.GetValue(dryRunOption);
             bool assumeYes = parseResult.GetValue(yesOption);
 
-            CoreManager manager = CreateManager(runtime);
+            CoreManager manager = runtime.CreateCoreManager();
             CoreCleanupResult preview = await manager.CleanupAsync(dryRun: true, token);
 
             if (preview.PlannedVersions.Count == 0)
@@ -327,13 +349,22 @@ internal static class CoreCommand
         return command;
     }
 
-    private static CoreManager CreateManager(SheathRuntime runtime) =>
-        new(
-            runtime.Paths,
-            runtime.CoreStore,
-            runtime.SettingsStore,
-            new CoreInspector(runtime.ProcessRunner),
-            runtime.CoreLocator);
+    private static Argument<string?> CreateOptionalNonEmptyArgument(string name, string description)
+    {
+        var argument = new Argument<string?>(name)
+        {
+            Arity = ArgumentArity.ZeroOrOne,
+            Description = description
+        };
+        argument.Validators.Add(result =>
+        {
+            if (result.Tokens.Count > 0 && string.IsNullOrWhiteSpace(result.Tokens[0].Value))
+            {
+                result.AddError($"Argument '{argument.Name}' cannot be empty.");
+            }
+        });
+        return argument;
+    }
 
     private static void ReportInstallActivation(CliOutput output, CoreInstallResult result)
     {
@@ -374,11 +405,5 @@ internal static class CoreCommand
         }
 
         output.WriteTable(table);
-    }
-
-    private sealed class DirectDownloadProgress(IProgress<(long Completed, long? Total)> inner)
-        : IProgress<DownloadProgress>
-    {
-        public void Report(DownloadProgress value) => inner.Report((value.BytesRead, value.TotalBytes));
     }
 }

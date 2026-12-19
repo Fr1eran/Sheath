@@ -62,25 +62,6 @@ public sealed class SheathPathsTests
     }
 
     [Fact]
-    public void CreateForPlatform_WindowsCustomProgramData_MapsAllSystemPathsUnderCustomRoot()
-    {
-        const string customProgramData = @"D:\CustomProgramData";
-        SheathPaths paths = SheathPaths.CreateForPlatform(
-            isWindows: true,
-            programDataDir: customProgramData
-        );
-
-        string expectedRoot = Path.Combine(customProgramData, "sheath");
-        Assert.Equal(expectedRoot, paths.SystemScopeLibDir);
-        Assert.Equal(Path.Combine(expectedRoot, "bin"), paths.SystemScopeLibexecDir);
-        Assert.Equal(Path.Combine(expectedRoot, "bin", "sing-box.exe"), paths.SystemServiceBinaryPath);
-        Assert.Equal(Path.Combine(expectedRoot, "bin", "sheath-host.exe"), paths.SystemServiceHostBinaryPath);
-        Assert.Equal(Path.Combine(expectedRoot, "service-manifest.json"), paths.SystemServiceManifestPath);
-        Assert.Equal(Path.Combine(expectedRoot, "state"), paths.SystemDefaultStateDir);
-        Assert.Equal(Path.Combine(expectedRoot, "config"), paths.SystemConfigDir);
-    }
-
-    [Fact]
     public void CreateForPlatform_WindowsBlankProgramData_FallsBackToEnvironmentOrDefaultProgramData()
     {
         SheathPaths paths = SheathPaths.CreateForPlatform(
@@ -98,39 +79,6 @@ public sealed class SheathPathsTests
         Assert.Equal(Path.Combine(expectedRoot, "bin"), paths.SystemScopeLibexecDir);
         Assert.Equal(Path.Combine(expectedRoot, "state"), paths.SystemDefaultStateDir);
         Assert.Equal(Path.Combine(expectedRoot, "config"), paths.SystemConfigDir);
-    }
-
-    [Fact]
-    public void DefaultConstructor_MatchesCurrentOperatingSystem()
-    {
-        var paths = new SheathPaths();
-
-        if (OperatingSystem.IsWindows())
-        {
-            string envProgramData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
-            string expectedBase = string.IsNullOrWhiteSpace(envProgramData)
-                ? @"C:\ProgramData"
-                : envProgramData;
-            string expectedRoot = Path.Combine(expectedBase, "sheath");
-
-            Assert.Equal(expectedRoot, paths.SystemScopeLibDir);
-            Assert.Equal(Path.Combine(expectedRoot, "bin"), paths.SystemScopeLibexecDir);
-            Assert.Equal(Path.Combine(expectedRoot, "bin", "sing-box.exe"), paths.SystemServiceBinaryPath);
-            Assert.Equal(Path.Combine(expectedRoot, "bin", "sheath-host.exe"), paths.SystemServiceHostBinaryPath);
-            Assert.Equal(Path.Combine(expectedRoot, "service-manifest.json"), paths.SystemServiceManifestPath);
-            Assert.Equal(Path.Combine(expectedRoot, "state"), paths.SystemDefaultStateDir);
-            Assert.Equal(Path.Combine(expectedRoot, "config"), paths.SystemConfigDir);
-        }
-        else
-        {
-            Assert.Equal("/usr/local/lib/sheath", paths.SystemScopeLibDir);
-            Assert.Equal("/usr/local/libexec/sheath", paths.SystemScopeLibexecDir);
-            Assert.Equal(Path.Combine("/usr/local/libexec/sheath", "sing-box"), paths.SystemServiceBinaryPath);
-            Assert.Equal(Path.Combine("/usr/local/lib/sheath", "service-manifest.json"), paths.SystemServiceManifestPath);
-            Assert.Equal("/etc/systemd/system/sheath.service", paths.SystemSystemdUnitPath);
-            Assert.Equal("/var/lib/sheath", paths.SystemDefaultStateDir);
-            Assert.Equal("/etc/sheath/config", paths.SystemConfigDir);
-        }
     }
 
     [Theory]

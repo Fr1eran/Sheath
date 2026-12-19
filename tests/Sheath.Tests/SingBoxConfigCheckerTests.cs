@@ -74,30 +74,6 @@ public sealed class SingBoxConfigCheckerTests
         );
     }
 
-    [Theory]
-    [InlineData(null, FakeConfigFile)]
-    [InlineData("", FakeConfigFile)]
-    [InlineData("   ", FakeConfigFile)]
-    [InlineData(FakeBinary, null)]
-    [InlineData(FakeBinary, "")]
-    [InlineData(FakeBinary, "   ")]
-    public async Task CheckMethods_RejectNullOrWhitespaceArguments(
-        string? binaryPath,
-        string? targetPath
-    )
-    {
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        var runner = new RecordingProcessRunner(new ProcessResult(0, string.Empty, string.Empty));
-        var checker = new SingBoxConfigChecker(runner);
-
-        await Assert.ThrowsAnyAsync<ArgumentException>(() =>
-            checker.CheckFileAsync(binaryPath!, targetPath!, ct: ct)
-        );
-        await Assert.ThrowsAnyAsync<ArgumentException>(() =>
-            checker.CheckDirectoryAsync(binaryPath!, targetPath!, ct: ct)
-        );
-    }
-
     [Fact]
     public async Task CheckFileAsync_ThrowsTimeoutExceptionWhenRunnerHangs()
     {

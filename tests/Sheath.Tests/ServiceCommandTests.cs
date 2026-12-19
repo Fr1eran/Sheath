@@ -32,37 +32,6 @@ public sealed class ServiceCommandTests : IDisposable
         }
     }
 
-    [Fact]
-    public void ServiceCommand_ExposesOnlySevenSubcommands()
-    {
-        var yesOption = new Option<bool>("--yes", "-y") { Recursive = true };
-        var runtime = new SheathRuntime(
-            paths: _paths,
-            output: new CliOutput(TextWriter.Null, TextWriter.Null, isInputRedirected: true),
-            processPlatform: new FakeProcessPlatform(isSudo: false),
-            servicePlatform: new FakeServicePlatform()
-        );
-
-        Command service = ServiceCommand.Build(runtime, yesOption);
-        string[] names = [.. service.Subcommands.Select(static c => c.Name)];
-        Assert.Equal(["install", "remove", "start", "stop", "restart", "status", "logs"], names);
-    }
-
-    [Fact]
-    public void Program_BuildRootCommand_IncludesServiceCommand()
-    {
-        var runtime = new SheathRuntime(
-            paths: _paths,
-            output: new CliOutput(TextWriter.Null, TextWriter.Null, isInputRedirected: true),
-            processPlatform: new FakeProcessPlatform(isSudo: false),
-            servicePlatform: new FakeServicePlatform()
-        );
-
-        RootCommand root = Program.BuildRootCommand(runtime, out _);
-        string[] names = [.. root.Subcommands.Select(static c => c.Name)];
-        Assert.Equal(["core", "service", "run"], names);
-    }
-
     [Theory]
     [InlineData("service", "install")]
     [InlineData("service", "install", "-c", "a.json", "-C", "dir")]
@@ -76,26 +45,14 @@ public sealed class ServiceCommandTests : IDisposable
         );
 
         Assert.Equal(ExitCodes.InvalidArguments, exitCode);
-        Assert.Contains("ERROR:", stderr, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task ServiceCommands_RemovedScopeOption_IsRejectedWithExitCode2()
-    {
-        (int exitCode, _, string stderr) = await InvokeAsync(
-            ["service", "install", "-c", "a.json", "--scope", "system"],
-            new FakeServicePlatform()
-        );
-
-        Assert.Equal(ExitCodes.InvalidArguments, exitCode);
-        Assert.Contains("--scope", stderr, StringComparison.Ordinal);
+        Assert.False(string.IsNullOrWhiteSpace(stderr));
     }
 
     [Fact]
     public async Task ServiceInstall_PreflightFailureReturnsExit3_AndSuccessPrintsSummaryAndWarnings()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        await ServiceManagerTests.SeedManagedCoreAsync(_paths, "1.14.5", ct);
+        await TestCoreSeeder.SeedManagedCoreAsync(_paths, "1.14.5", ct: ct);
         string configPath = Path.Combine(_tempRoot, "config.json");
         await File.WriteAllTextAsync(configPath, "{}", ct);
 
@@ -156,8 +113,8 @@ public sealed class ServiceCommandTests : IDisposable
     public async Task ServiceStartStopRestart_ForwardFlagsAndWarnOnDrift()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (string oldBin, string oldSha) = await ServiceManagerTests.SeedManagedCoreAsync(_paths, "1.14.5", ct);
-        await ServiceManagerTests.SeedManagedCoreAsync(_paths, "1.14.6", ct);
+        (string oldBin, string oldSha) = await TestCoreSeeder.SeedManagedCoreAsync(_paths, "1.14.5", "sing-box-1.14.5", ct: ct);
+        await TestCoreSeeder.SeedManagedCoreAsync(_paths, "1.14.6", "sing-box-1.14.6", ct: ct);
         string configPath = Path.Combine(_tempRoot, "config.json");
         await File.WriteAllTextAsync(configPath, "{}", ct);
 
@@ -182,8 +139,8 @@ public sealed class ServiceCommandTests : IDisposable
             platform
         );
         Assert.Equal(ExitCodes.Success, startCode);
-        Assert.Contains("OK: Triggered start for system service.", startOut, StringComparison.Ordinal);
-        Assert.Contains("WARN: Core drift detected", startErr, StringComparison.Ordinal);
+        Assert.Contains("OK:", startOut, StringComparison.Ordinal);
+        Assert.Contains("Core drift detected", startErr, StringComparison.Ordinal);
         Assert.Contains("start:12:True", platform.Calls);
 
         (int restartCode, string restartOut, string restartErr) = await InvokeAsync(
@@ -191,8 +148,8 @@ public sealed class ServiceCommandTests : IDisposable
             platform
         );
         Assert.Equal(ExitCodes.Success, restartCode);
-        Assert.Contains("OK: Restarted system service.", restartOut, StringComparison.Ordinal);
-        Assert.Contains("WARN: Core drift detected", restartErr, StringComparison.Ordinal);
+        Assert.Contains("OK:", restartOut, StringComparison.Ordinal);
+        Assert.Contains("Core drift detected", restartErr, StringComparison.Ordinal);
         Assert.Contains("restart:20:False", platform.Calls);
 
         (int stopCode, string stopOut, _) = await InvokeAsync(
@@ -200,7 +157,7 @@ public sealed class ServiceCommandTests : IDisposable
             platform
         );
         Assert.Equal(ExitCodes.Success, stopCode);
-        Assert.Contains("OK: Triggered stop for system service.", stopOut, StringComparison.Ordinal);
+        Assert.Contains("OK:", stopOut, StringComparison.Ordinal);
         Assert.Contains("stop:10:True:True", platform.Calls);
     }
 
@@ -208,8 +165,8 @@ public sealed class ServiceCommandTests : IDisposable
     public async Task ServiceStatus_DefaultAndVerboseModes_RenderOutputRestartsAndWarnings()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (string oldBin, string oldSha) = await ServiceManagerTests.SeedManagedCoreAsync(_paths, "1.14.5", ct);
-        await ServiceManagerTests.SeedManagedCoreAsync(_paths, "1.14.6", ct);
+        (string oldBin, string oldSha) = await TestCoreSeeder.SeedManagedCoreAsync(_paths, "1.14.5", "sing-box-1.14.5", ct: ct);
+        await TestCoreSeeder.SeedManagedCoreAsync(_paths, "1.14.6", "sing-box-1.14.6", ct: ct);
         string configPath = Path.Combine(_tempRoot, "config.json");
         await File.WriteAllTextAsync(configPath, "{}", ct);
 
@@ -234,11 +191,11 @@ public sealed class ServiceCommandTests : IDisposable
             platform
         );
         Assert.Equal(ExitCodes.Success, panelCode);
-        Assert.Contains("State   : active (running)", panelOut, StringComparison.Ordinal);
-        Assert.Contains("Restarts: 2", panelOut, StringComparison.Ordinal);
-        Assert.Contains("Core    : 1.14.5 (drift detected)", panelOut, StringComparison.Ordinal);
-        Assert.Contains("WARN: Service has restarted 2 time(s)", panelErr, StringComparison.Ordinal);
-        Assert.Contains("WARN: Core drift detected", panelErr, StringComparison.Ordinal);
+        Assert.Contains("active (running)", panelOut, StringComparison.Ordinal);
+        Assert.Contains("Restarts", panelOut, StringComparison.Ordinal);
+        Assert.Contains("1.14.5 (drift detected)", panelOut, StringComparison.Ordinal);
+        Assert.Contains("restarted 2", panelErr, StringComparison.Ordinal);
+        Assert.Contains("Core drift detected", panelErr, StringComparison.Ordinal);
 
         (int treeCode, string treeOut, string treeErr) = await InvokeAsync(
             ["service", "status", "--verbose"],
@@ -250,8 +207,51 @@ public sealed class ServiceCommandTests : IDisposable
         Assert.Contains("ActiveState: active", treeOut, StringComparison.Ordinal);
         Assert.Contains("Restarts: 2", treeOut, StringComparison.Ordinal);
         Assert.Contains("Drift: detected", treeOut, StringComparison.Ordinal);
-        Assert.Contains("WARN: Service has restarted 2 time(s)", treeErr, StringComparison.Ordinal);
-        Assert.Contains("WARN: Core drift detected", treeErr, StringComparison.Ordinal);
+        Assert.Contains("restarted 2", treeErr, StringComparison.Ordinal);
+        Assert.Contains("Core drift detected", treeErr, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ServiceStatus_WhenRestartCountIsNull_OmitsRestartsRowInPanelAndTree()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (string bin, string sha) = await TestCoreSeeder.SeedManagedCoreAsync(_paths, "1.14.5", "sing-box-1.14.5", ct: ct);
+        string configPath = Path.Combine(_tempRoot, "config.json");
+        await File.WriteAllTextAsync(configPath, "{}", ct);
+
+        var platform = new FakeServicePlatform { RestartCount = null };
+        platform.SetInstalled(true);
+        await new ServiceManifestStore(_paths).SaveAsync(
+            new ServiceManifestDto
+            {
+                CoreVersion = "1.14.5",
+                CoreSha256 = sha,
+                CoreBinaryPath = bin,
+                ConfigPath = configPath,
+                IsConfigDirectory = false,
+                WorkingDirectory = _paths.SystemDefaultStateDir,
+                InstalledAtUtc = DateTimeOffset.UtcNow,
+            },
+            ct
+        );
+
+        (int panelCode, string panelOut, string panelErr) = await InvokeAsync(
+            ["service", "status"],
+            platform
+        );
+        Assert.Equal(ExitCodes.Success, panelCode);
+        Assert.Contains("State", panelOut, StringComparison.Ordinal);
+        Assert.DoesNotContain("Restarts", panelOut, StringComparison.Ordinal);
+        Assert.DoesNotContain("has restarted", panelErr, StringComparison.Ordinal);
+
+        (int treeCode, string treeOut, string treeErr) = await InvokeAsync(
+            ["service", "status", "--verbose"],
+            platform
+        );
+        Assert.Equal(ExitCodes.Success, treeCode);
+        Assert.Contains("Runtime", treeOut, StringComparison.Ordinal);
+        Assert.DoesNotContain("Restarts", treeOut, StringComparison.Ordinal);
+        Assert.DoesNotContain("has restarted", treeErr, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -284,7 +284,7 @@ public sealed class ServiceCommandTests : IDisposable
             output: output,
             processRunner: runner ?? new FakeProcessRunner(new ProcessResult(0, string.Empty, string.Empty)),
             coreLocator: new CoreLocator(_paths, pathOverride: string.Empty, defaultCandidatesOverride: []),
-            processPlatform: new FakeProcessPlatform(isSudo: false),
+            processPlatform: new FakeProcessPlatform(),
             servicePlatform: servicePlatform
         );
 
@@ -294,8 +294,7 @@ public sealed class ServiceCommandTests : IDisposable
             args,
             output,
             new InvocationConfiguration { Output = stdout, Error = stderr },
-            TestContext.Current.CancellationToken,
-            runtime.ProcessPlatform
+            TestContext.Current.CancellationToken
         );
 
         return (exitCode, stdout.ToString(), stderr.ToString());

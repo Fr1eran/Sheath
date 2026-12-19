@@ -1,3 +1,4 @@
+using Sheath.Core;
 using Spectre.Console;
 
 namespace Sheath.Cli;
@@ -13,23 +14,21 @@ internal sealed class CliOutput
     private readonly IAnsiConsole _errConsole;
     private readonly bool _isInputRedirected;
     private readonly IAnsiConsole _outConsole;
-    private readonly TextWriter _stderr;
-    private readonly TextWriter _stdout;
 
     public CliOutput(
         TextWriter? stdout = null,
         TextWriter? stderr = null,
         bool? isInputRedirected = null)
     {
-        _stdout = stdout ?? Console.Out;
-        _stderr = stderr ?? Console.Error;
+        TextWriter outWriter = stdout ?? Console.Out;
+        TextWriter errWriter = stderr ?? Console.Error;
         _isInputRedirected = isInputRedirected ?? Console.IsInputRedirected;
         _outConsole = CreateConsole(
-            _stdout,
-            isUnredirectedConsole: ReferenceEquals(_stdout, Console.Out) && !Console.IsOutputRedirected);
+            outWriter,
+            isUnredirectedConsole: ReferenceEquals(outWriter, Console.Out) && !Console.IsOutputRedirected);
         _errConsole = CreateConsole(
-            _stderr,
-            isUnredirectedConsole: ReferenceEquals(_stderr, Console.Error) && !Console.IsErrorRedirected);
+            errWriter,
+            isUnredirectedConsole: ReferenceEquals(errWriter, Console.Error) && !Console.IsErrorRedirected);
     }
 
     public bool IsInteractive => _outConsole.Profile.Capabilities.Interactive;
@@ -79,22 +78,8 @@ internal sealed class CliOutput
         _outConsole.Write(table);
     }
 
-    public void WriteTree(Tree tree)
-    {
-        ArgumentNullException.ThrowIfNull(tree);
-
-        if (!UseRichOutput)
-        {
-            tree.Guide = TreeGuide.Ascii;
-        }
-
-        _outConsole.Write(tree);
-    }
-
     public void WriteTree(CliTreeNode root)
     {
-        ArgumentNullException.ThrowIfNull(root);
-
         if (!UseRichOutput)
         {
             WritePlainTreeNode(root, depth: 0);
@@ -150,10 +135,6 @@ internal sealed class CliOutput
             : new Markup($"{labelMarkup}: {Markup.Escape(node.Value)}");
     }
 
-    public void WriteRawLine(string line) => _stdout.WriteLine(line);
-
-    public void WriteErrorRawLine(string line) => _stderr.WriteLine(line);
-
     public void WriteKeyValuePanel(string title, IReadOnlyList<(string Key, string Value)> rows)
     {
         if (rows.Count == 0)
@@ -196,29 +177,15 @@ internal sealed class CliOutput
             );
     }
 
-    public Task RunStatusAsync(
-        string statusMessage,
-        Func<Action<string>, CancellationToken, Task> action,
-        CancellationToken ct = default) =>
-        RunStatusAsync<object?>(
-            statusMessage,
-            async (update, token) =>
-            {
-                await action(update, token);
-                return null;
-            },
-            ct
-        );
-
     public async Task RunProgressAsync(
         string description,
-        Func<IProgress<(long Completed, long? Total)>, CancellationToken, Task> action,
+        Func<IProgress<DownloadProgress>, CancellationToken, Task> action,
         CancellationToken ct = default)
     {
         if (!IsInteractive)
         {
             WriteInfo(description);
-            await action(new DirectProgress<(long, long?)>(_ => { }), ct);
+            await action(new DirectProgress<DownloadProgress>(_ => { }), ct);
             return;
         }
 
@@ -236,13 +203,13 @@ internal sealed class CliOutput
                 var task = ctx.AddTask(Markup.Escape(description), autoStart: true);
                 task.IsIndeterminate = true;
 
-                var progress = new DirectProgress<(long Completed, long? Total)>(report =>
+                var progress = new DirectProgress<DownloadProgress>(report =>
                 {
-                    if (report.Total is { } total and > 0)
+                    if (report.TotalBytes is { } total and > 0)
                     {
                         task.IsIndeterminate = false;
                         task.MaxValue = total;
-                        task.Value = Math.Clamp(report.Completed, 0, total);
+                        task.Value = Math.Clamp(report.BytesRead, 0, total);
                     }
                     else
                     {

@@ -43,10 +43,6 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         TimeSpan? pollInterval = null
     )
     {
-        ArgumentNullException.ThrowIfNull(paths);
-        ArgumentNullException.ThrowIfNull(processRunner);
-        ArgumentNullException.ThrowIfNull(processPlatform);
-
         _paths = paths;
         _processRunner = processRunner;
         _processPlatform = processPlatform;
@@ -63,11 +59,7 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         CancellationToken ct = default
     )
     {
-        ArgumentNullException.ThrowIfNull(request);
-        ArgumentException.ThrowIfNullOrWhiteSpace(request.CoreBinaryPath);
-        ArgumentException.ThrowIfNullOrWhiteSpace(request.ConfigPath);
-
-        EnsureOperationAllowed(isReadOnly: false);
+        EnsurePrivileged();
 
         if (!File.Exists(request.CoreBinaryPath))
         {
@@ -86,7 +78,13 @@ internal sealed class LinuxServicePlatform : IServicePlatform
             Mode0755
         );
 
-        string effectiveConfigPath = MirrorConfig(request.ConfigPath, request.IsConfigDirectory);
+        string effectiveConfigPath = StoreHelper.MirrorConfig(
+            request.ConfigPath,
+            _paths.SystemConfigDir,
+            request.IsConfigDirectory,
+            Mode0644,
+            Mode0755
+        );
 
         bool useDefaultStateDir = string.IsNullOrWhiteSpace(request.StateDirectory);
         string effectiveStateDir = useDefaultStateDir
@@ -135,7 +133,7 @@ internal sealed class LinuxServicePlatform : IServicePlatform
 
     public async Task RemoveAsync(CancellationToken ct = default)
     {
-        EnsureOperationAllowed(isReadOnly: false);
+        EnsurePrivileged();
 
         await RunSystemctlAllowFailureAsync(["stop", UnitName], ct);
         await RunSystemctlAllowFailureAsync(["disable", UnitName], ct);
@@ -157,7 +155,7 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         CancellationToken ct = default
     )
     {
-        EnsureOperationAllowed(isReadOnly: false);
+        EnsurePrivileged();
 
         await RunSystemctlAsync(["start", UnitName], ct);
         if (!noWait)
@@ -172,7 +170,7 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         CancellationToken ct = default
     )
     {
-        EnsureOperationAllowed(isReadOnly: false);
+        EnsurePrivileged();
 
         await RunSystemctlAsync(["restart", UnitName], ct);
         if (!noWait)
@@ -188,7 +186,7 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         CancellationToken ct = default
     )
     {
-        EnsureOperationAllowed(isReadOnly: false);
+        EnsurePrivileged();
 
         if (force)
         {
@@ -228,7 +226,7 @@ internal sealed class LinuxServicePlatform : IServicePlatform
                 );
                 throw new CliCommandException(
                     ExitCodes.Timeout,
-                    $"Timed out after {FormatSeconds(timeout)}s waiting for {UnitName} to stop; sent SIGKILL."
+                    $"Timed out after {StoreHelper.FormatSeconds(timeout)}s waiting for {UnitName} to stop; sent SIGKILL."
                 );
             }
 
@@ -240,8 +238,6 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         CancellationToken ct = default
     )
     {
-        EnsureOperationAllowed(isReadOnly: true);
-
         Dictionary<string, string> props = await QueryPropertiesAsync(
             [
                 "LoadState",
@@ -302,8 +298,6 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         CancellationToken ct = default
     )
     {
-        EnsureOperationAllowed(isReadOnly: true);
-
         if (lines < 0)
         {
             throw new ArgumentOutOfRangeException(
@@ -334,57 +328,6 @@ internal sealed class LinuxServicePlatform : IServicePlatform
             Environment.CurrentDirectory,
             ct
         );
-    }
-
-    private string MirrorConfig(string sourcePath, bool isConfigDirectory)
-    {
-        if (Directory.Exists(_paths.SystemConfigDir))
-        {
-            Directory.Delete(_paths.SystemConfigDir, recursive: true);
-        }
-
-        if (Path.GetDirectoryName(_paths.SystemConfigDir) is { } parentDir
-            && !Directory.Exists(parentDir))
-        {
-            StoreHelper.EnsureDirectory(parentDir, Mode0755);
-        }
-
-        StoreHelper.EnsureDirectory(_paths.SystemConfigDir, Mode0755);
-
-        if (!isConfigDirectory)
-        {
-            string destinationFile = Path.Combine(_paths.SystemConfigDir, Path.GetFileName(sourcePath));
-            StoreHelper.CopyReplace(sourcePath, destinationFile, Mode0644, Mode0755);
-            return destinationFile;
-        }
-
-        if (!Directory.Exists(sourcePath))
-        {
-            throw new CliCommandException(
-                ExitCodes.GeneralError,
-                $"Configuration directory not found: {sourcePath}"
-            );
-        }
-
-        CopyDirectoryMirror(sourcePath, _paths.SystemConfigDir);
-        return _paths.SystemConfigDir;
-    }
-
-    private static void CopyDirectoryMirror(string sourceDir, string destDir)
-    {
-        StoreHelper.EnsureDirectory(destDir, Mode0755);
-
-        foreach (string sourceFile in Directory.GetFiles(sourceDir))
-        {
-            string destFile = Path.Combine(destDir, Path.GetFileName(sourceFile));
-            StoreHelper.CopyReplace(sourceFile, destFile, Mode0644, Mode0755);
-        }
-
-        foreach (string subDir in Directory.GetDirectories(sourceDir))
-        {
-            string destSubDir = Path.Combine(destDir, Path.GetFileName(subDir));
-            CopyDirectoryMirror(subDir, destSubDir);
-        }
     }
 
     private async Task ApplySeLinuxContextAsync(List<string> warnings, CancellationToken ct)
@@ -491,7 +434,7 @@ internal sealed class LinuxServicePlatform : IServicePlatform
                 string? logs = await TryGetRecentJournalLogsAsync(ct);
                 throw new CliCommandException(
                     ExitCodes.Timeout,
-                    $"Timed out after {FormatSeconds(timeout)}s waiting for {UnitName} to reach active/running (last state: {activeState}/{subState}).",
+                    $"Timed out after {StoreHelper.FormatSeconds(timeout)}s waiting for {UnitName} to reach active/running (last state: {activeState}/{subState}).",
                     logs
                 );
             }
@@ -592,9 +535,9 @@ internal sealed class LinuxServicePlatform : IServicePlatform
         }
     }
 
-    private void EnsureOperationAllowed(bool isReadOnly)
+    private void EnsurePrivileged()
     {
-        if (!isReadOnly && !_isPrivilegedProcess())
+        if (!_isPrivilegedProcess())
         {
             throw new UnauthorizedAccessException(
                 "System service management requires root privileges. Re-run with sudo."
@@ -612,32 +555,32 @@ internal sealed class LinuxServicePlatform : IServicePlatform
     {
         string configFlag = isConfigDirectory ? "-C" : "-c";
         var sb = new StringBuilder();
-        sb.AppendLine("[Unit]");
-        sb.AppendLine("Description=Sheath sing-box service");
-        sb.AppendLine("After=network-online.target nss-lookup.target");
-        sb.AppendLine("Wants=network-online.target");
-        sb.AppendLine();
-        sb.AppendLine("[Service]");
-        sb.AppendLine("Type=simple");
-        sb.AppendLine(
-            "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH"
+        sb.Append("[Unit]\n");
+        sb.Append("Description=Sheath sing-box service\n");
+        sb.Append("After=network-online.target nss-lookup.target\n");
+        sb.Append("Wants=network-online.target\n");
+        sb.Append('\n');
+        sb.Append("[Service]\n");
+        sb.Append("Type=simple\n");
+        sb.Append(
+            "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH\n"
         );
-        sb.AppendLine(
-            "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH"
+        sb.Append(
+            "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH\n"
         );
         if (includeStateDirectoryDirective)
         {
-            sb.AppendLine("StateDirectory=sheath");
+            sb.Append("StateDirectory=sheath\n");
         }
 
-        sb.AppendLine(
-            $"ExecStart={FormatSystemdArg(binaryPath)} run {configFlag} {FormatSystemdArg(configPath)} -D {FormatSystemdArg(stateDirectory)}"
+        sb.Append(
+            $"ExecStart={FormatSystemdArg(binaryPath)} run {configFlag} {FormatSystemdArg(configPath)} -D {FormatSystemdArg(stateDirectory)}\n"
         );
-        sb.AppendLine("Restart=on-failure");
-        sb.AppendLine("RestartSec=5s");
-        sb.AppendLine();
-        sb.AppendLine("[Install]");
-        sb.AppendLine("WantedBy=multi-user.target");
+        sb.Append("Restart=on-failure\n");
+        sb.Append("RestartSec=5s\n");
+        sb.Append('\n');
+        sb.Append("[Install]\n");
+        sb.Append("WantedBy=multi-user.target\n");
         return sb.ToString();
     }
 
@@ -662,7 +605,7 @@ internal sealed class LinuxServicePlatform : IServicePlatform
     ) =>
         StoreHelper.WriteAsync(
             destinationPath,
-            (tempPath, token) => File.WriteAllTextAsync(tempPath, content, Encoding.UTF8, token),
+            (tempPath, token) => File.WriteAllTextAsync(tempPath, content, token),
             fileUnixMode,
             directoryUnixMode,
             ct
@@ -695,7 +638,4 @@ internal sealed class LinuxServicePlatform : IServicePlatform
 
     private static string FirstNonEmpty(string primary, string fallback) =>
         !string.IsNullOrWhiteSpace(primary) ? primary.Trim() : fallback.Trim();
-
-    private static string FormatSeconds(TimeSpan duration) =>
-        duration.TotalSeconds.ToString("0.#", CultureInfo.InvariantCulture);
 }

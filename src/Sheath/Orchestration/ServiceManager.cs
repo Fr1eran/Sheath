@@ -28,10 +28,6 @@ internal sealed record ServiceInstallResult(
     bool IsConfigDirectory
 );
 
-internal sealed record ServiceControlResult(
-    CoreDriftInfo? Drift = null
-);
-
 internal sealed record ServiceStatusResult(
     ServiceStatusInfo Status,
     ServiceManifestDto Manifest,
@@ -52,9 +48,7 @@ internal sealed class ServiceManager(
         CancellationToken ct = default
     )
     {
-        ArgumentNullException.ThrowIfNull(request);
-
-        (string configPath, bool isConfigDirectory) = ResolveConfig(
+        (string configPath, bool isConfigDirectory) = RunManager.ResolveConfig(
             request.ConfigFilePath,
             request.ConfigDirectoryPath
         );
@@ -67,8 +61,12 @@ internal sealed class ServiceManager(
             ? processPlatform.ResolveCallerPaths(paths)
             : paths;
 
-        CoreBinaryResolver resolver = CreateBinaryResolver(callerPaths);
-        ResolvedCoreBinary coreBinary = await resolver.ResolveAsync(verifyIntegrity: true, ct: ct);
+        ResolvedCoreBinary coreBinary = await CoreBinaryResolver.ResolveAsync(
+            callerPaths,
+            ReferenceEquals(callerPaths, paths) ? coreLocator : null,
+            verifyIntegrity: true,
+            ct: ct
+        );
         string coreSha256 = await CoreInspector.ComputeSha256Async(coreBinary.BinaryPath, ct);
 
         await EnsureConfigValidAsync(
@@ -92,7 +90,6 @@ internal sealed class ServiceManager(
 
         var manifest = new ServiceManifestDto
         {
-            SchemaVersion = SheathJsonContext.SupportedSchemaVersion,
             CoreVersion = coreBinary.Version,
             CoreSha256 = coreSha256,
             CoreBinaryPath = outcome.EffectiveBinaryPath,
@@ -138,23 +135,13 @@ internal sealed class ServiceManager(
         }
     }
 
-    public async Task<ServiceControlResult> StartAsync(
+    public Task<CoreDriftInfo?> StartAsync(
         TimeSpan timeout,
         bool noWait,
         CancellationToken ct = default
-    )
-    {
-        EnsureInstalled();
-        ServiceManifestDto manifest = await LoadRequiredManifestAsync(ct);
+    ) => RunValidatedControlAsync(token => servicePlatform.StartAsync(timeout, noWait, token), ct);
 
-        await ValidateServiceConfigAsync(manifest, ct);
-
-        CoreDriftInfo? drift = await DetectCoreDriftAsync(manifest, ct);
-        await servicePlatform.StartAsync(timeout, noWait, ct);
-        return new ServiceControlResult(drift);
-    }
-
-    public async Task<ServiceControlResult> StopAsync(
+    public async Task StopAsync(
         TimeSpan timeout,
         bool noWait,
         bool force,
@@ -163,13 +150,17 @@ internal sealed class ServiceManager(
     {
         EnsureInstalled();
         await servicePlatform.StopAsync(timeout, noWait, force, ct);
-        return new ServiceControlResult();
     }
 
-    public async Task<ServiceControlResult> RestartAsync(
+    public Task<CoreDriftInfo?> RestartAsync(
         TimeSpan timeout,
         bool noWait,
         CancellationToken ct = default
+    ) => RunValidatedControlAsync(token => servicePlatform.RestartAsync(timeout, noWait, token), ct);
+
+    private async Task<CoreDriftInfo?> RunValidatedControlAsync(
+        Func<CancellationToken, Task> controlAction,
+        CancellationToken ct
     )
     {
         EnsureInstalled();
@@ -178,8 +169,8 @@ internal sealed class ServiceManager(
         await ValidateServiceConfigAsync(manifest, ct);
 
         CoreDriftInfo? drift = await DetectCoreDriftAsync(manifest, ct);
-        await servicePlatform.RestartAsync(timeout, noWait, ct);
-        return new ServiceControlResult(drift);
+        await controlAction(ct);
+        return drift;
     }
 
     public async Task<ServiceStatusResult> GetStatusAsync(
@@ -290,24 +281,23 @@ internal sealed class ServiceManager(
             ? processPlatform.ResolveCallerPaths(paths)
             : paths;
 
-        CoreBinaryResolver resolver = CreateBinaryResolver(callerPaths);
-
         ResolvedCoreBinary activeCore;
+        string activeSha256;
         try
         {
-            activeCore = await resolver.ResolveAsync(verifyIntegrity: false, ct: ct);
+            activeCore = await CoreBinaryResolver.ResolveAsync(
+                callerPaths,
+                ReferenceEquals(callerPaths, paths) ? coreLocator : null,
+                verifyIntegrity: false,
+                ct: ct
+            );
+            activeSha256 = await CoreInspector.ComputeSha256Async(activeCore.BinaryPath, ct);
         }
         catch (Exception ex) when (ex is FileNotFoundException or IOException or InvalidDataException)
         {
             return null;
         }
 
-        if (!File.Exists(activeCore.BinaryPath))
-        {
-            return null;
-        }
-
-        string activeSha256 = await CoreInspector.ComputeSha256Async(activeCore.BinaryPath, ct);
         if (string.Equals(manifest.CoreSha256, activeSha256, StringComparison.OrdinalIgnoreCase))
         {
             return null;
@@ -327,40 +317,6 @@ internal sealed class ServiceManager(
             activeCore.Source,
             warning
         );
-    }
-
-    private CoreBinaryResolver CreateBinaryResolver(SheathPaths targetPaths) =>
-        ReferenceEquals(targetPaths, paths) && coreLocator is not null
-            ? new CoreBinaryResolver(targetPaths, coreLocator)
-            : new CoreBinaryResolver(targetPaths);
-
-    private static (string Path, bool IsDirectory) ResolveConfig(
-        string? configFilePath,
-        string? configDirectoryPath
-    )
-    {
-        bool hasFile = !string.IsNullOrWhiteSpace(configFilePath);
-        bool hasDir = !string.IsNullOrWhiteSpace(configDirectoryPath);
-
-        if (hasFile && hasDir)
-        {
-            throw new CliCommandException(
-                ExitCodes.InvalidArguments,
-                "Cannot specify both '-c/--config' and '-C/--config-directory'."
-            );
-        }
-
-        if (!hasFile && !hasDir)
-        {
-            throw new CliCommandException(
-                ExitCodes.InvalidArguments,
-                "Specify '-c/--config' or '-C/--config-directory'."
-            );
-        }
-
-        return hasFile
-            ? (Path.GetFullPath(configFilePath!.Trim()), false)
-            : (Path.GetFullPath(configDirectoryPath!.Trim()), true);
     }
 
     internal static string FormatInstallFirstHint() =>

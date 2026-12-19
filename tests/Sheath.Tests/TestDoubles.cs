@@ -1,7 +1,9 @@
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
+using Sheath.Cli;
 using Sheath.Core;
+using Sheath.Platform;
 
 namespace Sheath.Tests;
 
@@ -19,16 +21,6 @@ internal sealed class FakeHttpMessageHandler(Func<HttpRequestMessage, HttpRespon
         Requests.Add(new RecordedHttpRequest(request.RequestUri, request.Headers.Authorization));
         return Task.FromResult(responder(request));
     }
-}
-
-internal sealed class StubHttpMessageHandler(
-    Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler)
-    : HttpMessageHandler
-{
-    protected override Task<HttpResponseMessage> SendAsync(
-        HttpRequestMessage request,
-        CancellationToken cancellationToken) =>
-        handler(request, cancellationToken);
 }
 
 internal sealed class FakeProcessRunner : IProcessRunner
@@ -65,7 +57,8 @@ internal sealed class RecordingProcessRunner : IProcessRunner
         Func<string, IReadOnlyList<string>, CancellationToken, Task<ProcessResult>> callback) =>
         _callback = callback;
 
-    public int CallCount { get; private set; }
+    public List<(string ProgramName, IReadOnlyList<string> Arguments)> Calls { get; } = [];
+    public int CallCount => Calls.Count;
     public string? LastProgramName { get; private set; }
     public IReadOnlyList<string>? LastArguments { get; private set; }
 
@@ -75,7 +68,7 @@ internal sealed class RecordingProcessRunner : IProcessRunner
         string? workingDirectory = null,
         CancellationToken ct = default)
     {
-        CallCount++;
+        Calls.Add((programName, arguments.ToArray()));
         LastProgramName = programName;
         LastArguments = arguments;
         return _overrideResult is { } overridden
@@ -100,30 +93,82 @@ internal sealed class DelayedProcessRunner(TaskCompletionSource? started = null)
     }
 }
 
-internal static class TestCoreHelpers
+internal sealed class FakeProcessPlatform : IProcessPlatform
 {
-    public static async Task SetupManagedCoreAsync(
+    public bool IsSudo { get; set; }
+    public bool ThrowOnEnsureNotSudo { get; set; }
+    public int EnsureNotSudoCallCount { get; private set; }
+    public SheathPaths? CallerPathsOverride { get; set; }
+    public bool RejectStateDirWritable { get; set; }
+    public List<string> CheckedStateDirs { get; } = [];
+    public int ForegroundExitCode { get; set; }
+    public Func<string, IReadOnlyList<string>, string, CancellationToken, Task<int>>? ForegroundHandler { get; set; }
+    public List<(string ExecutablePath, IReadOnlyList<string> Arguments, string WorkingDirectory)> RunCalls { get; } = [];
+
+    public bool IsSudoInvocation() => IsSudo;
+
+    public void EnsureNotSudoInvocation()
+    {
+        EnsureNotSudoCallCount++;
+        if (ThrowOnEnsureNotSudo || IsSudo)
+        {
+            throw new CliCommandException(
+                ExitCodes.PermissionDenied,
+                "Refusing to run this command under sudo."
+            );
+        }
+    }
+
+    public SheathPaths ResolveCallerPaths(SheathPaths defaultPaths) =>
+        CallerPathsOverride ?? defaultPaths;
+
+    public void EnsureStateDirectoryWritable(string stateDir)
+    {
+        CheckedStateDirs.Add(stateDir);
+        if (RejectStateDirWritable)
+        {
+            throw new UnauthorizedAccessException($"State path '{stateDir}' is not writable.");
+        }
+    }
+
+    public Task<int> RunForegroundAsync(
+        string executablePath,
+        IReadOnlyList<string> arguments,
+        string workingDirectory,
+        CancellationToken ct = default)
+    {
+        RunCalls.Add((executablePath, arguments.ToArray(), workingDirectory));
+        return ForegroundHandler is not null
+            ? ForegroundHandler(executablePath, arguments, workingDirectory, ct)
+            : Task.FromResult(ForegroundExitCode);
+    }
+}
+
+internal static class TestCoreSeeder
+{
+    public static async Task<(string BinaryPath, string Sha256)> SeedManagedCoreAsync(
         SheathPaths paths,
         string version,
-        CancellationToken ct)
+        string content = "dummy-binary",
+        int maxKeep = int.MaxValue,
+        CancellationToken ct = default)
     {
-        if (OperatingSystem.IsWindows())
+        string binaryPath = paths.GetCoreVersionBinaryPath(version);
+        Directory.CreateDirectory(Path.GetDirectoryName(binaryPath)!);
+        byte[] bytes = Encoding.UTF8.GetBytes(content);
+        await File.WriteAllBytesAsync(binaryPath, bytes, ct);
+
+        if (!OperatingSystem.IsWindows())
         {
-            return;
+            File.SetUnixFileMode(
+                binaryPath,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+            );
         }
 
-        string versionDir = paths.GetCoreVersionDir(version);
-        Directory.CreateDirectory(versionDir);
-
-        string binaryPath = paths.GetCoreVersionBinaryPath(version);
-        byte[] dummyBytes = Encoding.UTF8.GetBytes($"dummy-{version}");
-        await File.WriteAllBytesAsync(binaryPath, dummyBytes, ct);
-        File.SetUnixFileMode(
-            binaryPath,
-            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-
-        string sha256 = Convert.ToHexStringLower(SHA256.HashData(dummyBytes));
-        var coreStore = new CoreStore(paths);
-        await coreStore.CommitInstallAsync(version, sha256, ct: ct);
+        string sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
+        var store = new CoreStore(paths);
+        await store.CommitInstallAsync(version, sha256, maxKeep: maxKeep, ct: ct);
+        return (binaryPath, sha256);
     }
 }

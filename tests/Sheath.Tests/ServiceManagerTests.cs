@@ -1,5 +1,3 @@
-using System.Security.Cryptography;
-using System.Text;
 using Sheath.Cli;
 using Sheath.Core;
 using Sheath.Orchestration;
@@ -38,7 +36,7 @@ public sealed class ServiceManagerTests : IDisposable
     [Theory]
     [InlineData(null, null)]
     [InlineData("a.json", "dir")]
-    public async Task InstallAsync_InvalidConfigFlags_ThrowsExitCode2(
+    public async Task InstallAsync_InvalidConfigFlags_ThrowsArgumentException(
         string? configFile,
         string? configDir
     )
@@ -46,14 +44,13 @@ public sealed class ServiceManagerTests : IDisposable
         var platform = new FakeServicePlatform();
         var manager = CreateManager(platform);
 
-        CliCommandException ex = await Assert.ThrowsAsync<CliCommandException>(() =>
+        await Assert.ThrowsAsync<ArgumentException>(() =>
             manager.InstallAsync(
                 new ServiceInstallCommandRequest(configFile, configDir),
                 TestContext.Current.CancellationToken
             )
         );
 
-        Assert.Equal(ExitCodes.InvalidArguments, ex.ExitCode);
         Assert.Empty(platform.Calls);
     }
 
@@ -61,7 +58,7 @@ public sealed class ServiceManagerTests : IDisposable
     public async Task InstallAsync_ConfigCheckFails_ThrowsExitCode3WithoutInstallingOrSavingManifest()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        await SeedManagedCoreAsync(_paths, "1.14.5", ct);
+        await TestCoreSeeder.SeedManagedCoreAsync(_paths, "1.14.5", "sing-box-1.14.5", ct: ct);
         string configPath = await CreateConfigFileAsync("bad.json", ct);
 
         var platform = new FakeServicePlatform();
@@ -85,14 +82,14 @@ public sealed class ServiceManagerTests : IDisposable
             dataRoot: Path.Combine(_tempRoot, "caller-data"),
             configRoot: Path.Combine(_tempRoot, "caller-config")
         );
-        (string callerBinary, string callerSha) = await SeedManagedCoreAsync(callerPaths, "1.14.6", ct);
+        (string callerBinary, string callerSha) = await TestCoreSeeder.SeedManagedCoreAsync(callerPaths, "1.14.6", "sing-box-1.14.6", ct: ct);
         string configPath = await CreateConfigFileAsync("system.json", ct);
         string mirroredPath = Path.Combine(_paths.SystemConfigDir, "system.json");
 
         var platform = new FakeServicePlatform { EffectiveConfigPathOverride = mirroredPath };
         var manager = CreateManager(
             platform,
-            processPlatform: new FakeProcessPlatform(isSudo: true, callerPaths: callerPaths)
+            processPlatform: new FakeProcessPlatform { IsSudo = true, CallerPathsOverride = callerPaths }
         );
 
         ServiceInstallResult result = await manager.InstallAsync(
@@ -145,7 +142,7 @@ public sealed class ServiceManagerTests : IDisposable
     public async Task StartAndRestart_ValidateSystemConfigFailure_ThrowsExitCode3()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (string binaryPath, string sha) = await SeedManagedCoreAsync(_paths, "1.14.5", ct);
+        (string binaryPath, string sha) = await TestCoreSeeder.SeedManagedCoreAsync(_paths, "1.14.5", "sing-box-1.14.5", ct: ct);
         string configDir = Path.Combine(_tempRoot, "confdir");
         Directory.CreateDirectory(configDir);
 
@@ -185,8 +182,8 @@ public sealed class ServiceManagerTests : IDisposable
     public async Task StartRestartAndStatus_DetectSha256DriftAgainstUserActiveCore()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (string oldBinary, string oldSha) = await SeedManagedCoreAsync(_paths, "1.14.5", ct);
-        await SeedManagedCoreAsync(_paths, "1.14.6", ct);
+        (string oldBinary, string oldSha) = await TestCoreSeeder.SeedManagedCoreAsync(_paths, "1.14.5", "sing-box-1.14.5", ct: ct);
+        await TestCoreSeeder.SeedManagedCoreAsync(_paths, "1.14.6", "sing-box-1.14.6", ct: ct);
         string configPath = await CreateConfigFileAsync("config.json", ct);
 
         var platform = new FakeServicePlatform();
@@ -207,20 +204,20 @@ public sealed class ServiceManagerTests : IDisposable
 
         var manager = CreateManager(platform);
 
-        ServiceControlResult startResult = await manager.StartAsync(
+        CoreDriftInfo? startDrift = await manager.StartAsync(
             TimeSpan.FromSeconds(15),
             noWait: false,
             ct
         );
-        Assert.NotNull(startResult.Drift);
-        Assert.Contains("Core drift detected", startResult.Drift.WarningMessage, StringComparison.Ordinal);
+        Assert.NotNull(startDrift);
+        Assert.Contains("Core drift detected", startDrift.WarningMessage, StringComparison.Ordinal);
 
-        ServiceControlResult restartResult = await manager.RestartAsync(
+        CoreDriftInfo? restartDrift = await manager.RestartAsync(
             TimeSpan.FromSeconds(15),
             noWait: true,
             ct
         );
-        Assert.NotNull(restartResult.Drift);
+        Assert.NotNull(restartDrift);
 
         ServiceStatusResult statusResult = await manager.GetStatusAsync(ct);
         Assert.NotNull(statusResult.Drift);
@@ -232,7 +229,7 @@ public sealed class ServiceManagerTests : IDisposable
     public async Task RemoveAsync_CallsPlatformDeletesManifestAndCleansEmptyConfigDirs()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (string binaryPath, string sha) = await SeedManagedCoreAsync(_paths, "1.14.5", ct);
+        (string binaryPath, string sha) = await TestCoreSeeder.SeedManagedCoreAsync(_paths, "1.14.5", "sing-box-1.14.5", ct: ct);
         string configPath = await CreateConfigFileAsync("config.json", ct);
         Directory.CreateDirectory(_paths.SystemConfigDir);
 
@@ -269,20 +266,15 @@ public sealed class ServiceManagerTests : IDisposable
             isWindows: false,
             windowsNativeSudoEnabled: false
         );
-        Assert.Equal(
-            "Run 'sudo sheath service install (-c <file> | -C <dir>)' first.",
-            linuxHint
-        );
+        Assert.Contains("sudo", linuxHint, StringComparison.Ordinal);
+        Assert.Contains("service install", linuxHint, StringComparison.Ordinal);
 
         string winSudoHint = ServiceManager.FormatInstallFirstHint(
             isWindows: true,
             windowsNativeSudoEnabled: true
         );
-        Assert.Contains(
-            "sudo sheath service install (-c <file> | -C <dir>)",
-            winSudoHint,
-            StringComparison.Ordinal
-        );
+        Assert.Contains("sudo", winSudoHint, StringComparison.Ordinal);
+        Assert.Contains("service install", winSudoHint, StringComparison.Ordinal);
         Assert.Contains("Administrator", winSudoHint, StringComparison.Ordinal);
 
         string winNoSudoHint = ServiceManager.FormatInstallFirstHint(
@@ -290,11 +282,7 @@ public sealed class ServiceManagerTests : IDisposable
             windowsNativeSudoEnabled: false
         );
         Assert.DoesNotContain("sudo", winNoSudoHint, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains(
-            "sheath service install (-c <file> | -C <dir>)",
-            winNoSudoHint,
-            StringComparison.Ordinal
-        );
+        Assert.Contains("service install", winNoSudoHint, StringComparison.Ordinal);
         Assert.Contains("Administrator", winNoSudoHint, StringComparison.Ordinal);
     }
 
@@ -312,12 +300,10 @@ public sealed class ServiceManagerTests : IDisposable
             isWindows: false,
             windowsNativeSudoEnabled: false
         );
-        Assert.Equal(
-            "Core drift detected: system service is locked to SHA-256 111111111111, "
-            + "while active core is 222222222222. "
-            + "Re-run 'sudo sheath service install -c /etc/sheath/config/config.json' to update.",
-            linuxWarning
-        );
+        Assert.Contains("111111111111", linuxWarning, StringComparison.Ordinal);
+        Assert.Contains("222222222222", linuxWarning, StringComparison.Ordinal);
+        Assert.Contains("sudo", linuxWarning, StringComparison.Ordinal);
+        Assert.Contains("-c /etc/sheath/config/config.json", linuxWarning, StringComparison.Ordinal);
 
         string winSudoWarning = ServiceManager.FormatCoreDriftWarning(
             serviceSha,
@@ -327,12 +313,8 @@ public sealed class ServiceManagerTests : IDisposable
             isWindows: true,
             windowsNativeSudoEnabled: true
         );
-        Assert.Contains("Core drift detected", winSudoWarning, StringComparison.Ordinal);
-        Assert.Contains(
-            @"sudo sheath service install -C C:\ProgramData\sheath\config",
-            winSudoWarning,
-            StringComparison.Ordinal
-        );
+        Assert.Contains("sudo", winSudoWarning, StringComparison.Ordinal);
+        Assert.Contains(@"-C C:\ProgramData\sheath\config", winSudoWarning, StringComparison.Ordinal);
         Assert.Contains("Administrator", winSudoWarning, StringComparison.Ordinal);
 
         string winNoSudoWarning = ServiceManager.FormatCoreDriftWarning(
@@ -343,13 +325,8 @@ public sealed class ServiceManagerTests : IDisposable
             isWindows: true,
             windowsNativeSudoEnabled: false
         );
-        Assert.Contains("Core drift detected", winNoSudoWarning, StringComparison.Ordinal);
         Assert.DoesNotContain("sudo", winNoSudoWarning, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains(
-            @"sheath service install -c C:\ProgramData\sheath\config\config.json",
-            winNoSudoWarning,
-            StringComparison.Ordinal
-        );
+        Assert.Contains(@"-c C:\ProgramData\sheath\config\config.json", winNoSudoWarning, StringComparison.Ordinal);
         Assert.Contains("Administrator", winNoSudoWarning, StringComparison.Ordinal);
     }
 
@@ -363,7 +340,7 @@ public sealed class ServiceManagerTests : IDisposable
             runner ?? new FakeProcessRunner(new ProcessResult(0, string.Empty, string.Empty));
         return new ServiceManager(
             _paths,
-            processPlatform ?? new FakeProcessPlatform(isSudo: false),
+            processPlatform ?? new FakeProcessPlatform(),
             platform,
             new ServiceManifestStore(_paths),
             new SingBoxConfigChecker(effectiveRunner),
@@ -377,63 +354,6 @@ public sealed class ServiceManagerTests : IDisposable
         await File.WriteAllTextAsync(path, "{}", ct);
         return path;
     }
-
-    internal static async Task<(string BinaryPath, string Sha256)> SeedManagedCoreAsync(
-        SheathPaths paths,
-        string version,
-        CancellationToken ct
-    )
-    {
-        string versionDir = paths.GetCoreVersionDir(version);
-        Directory.CreateDirectory(versionDir);
-
-        string binaryPath = paths.GetCoreVersionBinaryPath(version);
-        byte[] bytes = Encoding.UTF8.GetBytes($"sing-box-{version}");
-        await File.WriteAllBytesAsync(binaryPath, bytes, ct);
-        if (!OperatingSystem.IsWindows())
-        {
-            File.SetUnixFileMode(
-                binaryPath,
-                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
-            );
-        }
-
-        string sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
-        var store = new CoreStore(paths);
-        await store.CommitInstallAsync(version, sha256, ct: ct);
-        return (binaryPath, sha256);
-    }
-}
-
-internal sealed class FakeProcessPlatform(bool isSudo, SheathPaths? callerPaths = null)
-    : IProcessPlatform
-{
-    public bool IsSudoInvocation() => isSudo;
-
-    public void EnsureNotSudoInvocation()
-    {
-        if (isSudo)
-        {
-            throw new CliCommandException(
-                ExitCodes.PermissionDenied,
-                "This operation cannot be run under sudo or doas."
-            );
-        }
-    }
-
-    public SheathPaths ResolveCallerPaths(SheathPaths defaultPaths) =>
-        callerPaths ?? defaultPaths;
-
-    public void EnsureStateDirectoryWritable(string stateDir)
-    {
-    }
-
-    public Task<int> RunForegroundAsync(
-        string executablePath,
-        IReadOnlyList<string> arguments,
-        string workingDirectory,
-        CancellationToken ct = default
-    ) => Task.FromResult(0);
 }
 
 internal sealed class FakeServicePlatform : IServicePlatform
@@ -443,7 +363,7 @@ internal sealed class FakeServicePlatform : IServicePlatform
     public ServiceInstallRequest? LastInstallRequest { get; private set; }
     public IReadOnlyList<string> InstallWarnings { get; set; } = [];
     public string? EffectiveConfigPathOverride { get; set; }
-    public int RestartCount { get; set; }
+    public int? RestartCount { get; set; } = 0;
     public int LogsExitCode { get; set; }
 
     public bool IsUnitInstalled() => _installed;

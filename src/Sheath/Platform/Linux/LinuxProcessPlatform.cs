@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Sheath.Core;
@@ -6,7 +7,6 @@ namespace Sheath.Platform.Linux;
 
 internal sealed partial class LinuxProcessPlatform : IProcessPlatform
 {
-    private const int SigInt = 2;
     private const int SigTerm = 15;
     private const int WOk = 2;
     private const int XOk = 1;
@@ -50,9 +50,6 @@ internal sealed partial class LinuxProcessPlatform : IProcessPlatform
         Func<IEnumerable<string>>? readEtcPasswd = null
     )
     {
-        ArgumentNullException.ThrowIfNull(defaultPaths);
-        ArgumentNullException.ThrowIfNull(getEnvironmentVariable);
-
         if (!isPrivilegedProcess)
         {
             return defaultPaths;
@@ -140,27 +137,6 @@ internal sealed partial class LinuxProcessPlatform : IProcessPlatform
         }
     }
 
-    internal static ProcessStartInfo BuildForegroundStartInfo(
-        string executablePath,
-        IReadOnlyList<string> arguments,
-        string workingDirectory
-    )
-    {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = executablePath,
-            WorkingDirectory = workingDirectory,
-            UseShellExecute = false,
-        };
-
-        foreach (string arg in arguments)
-        {
-            startInfo.ArgumentList.Add(arg);
-        }
-
-        return startInfo;
-    }
-
     public async Task<int> RunForegroundAsync(
         string executablePath,
         IReadOnlyList<string> arguments,
@@ -168,7 +144,7 @@ internal sealed partial class LinuxProcessPlatform : IProcessPlatform
         CancellationToken ct = default
     )
     {
-        ProcessStartInfo startInfo = BuildForegroundStartInfo(
+        ProcessStartInfo startInfo = ProcessRunner.BuildForegroundStartInfo(
             executablePath,
             arguments,
             workingDirectory
@@ -180,21 +156,17 @@ internal sealed partial class LinuxProcessPlatform : IProcessPlatform
             throw new InvalidOperationException($"Cannot start process '{startInfo.FileName}'.");
         }
 
-        int childPid = process.Id;
-
-        void ForwardSignal(PosixSignalContext context, int signal)
-        {
-            context.Cancel = true;
-            TryForwardSignal(childPid, signal);
-        }
-
         using var sigIntReg = PosixSignalRegistration.Create(
             PosixSignal.SIGINT,
-            context => ForwardSignal(context, SigInt)
+            context => context.Cancel = true
         );
         using var sigTermReg = PosixSignalRegistration.Create(
             PosixSignal.SIGTERM,
-            context => ForwardSignal(context, SigTerm)
+            context =>
+            {
+                context.Cancel = true;
+                TryForwardSignal(process, SigTerm);
+            }
         );
 
         try
@@ -204,16 +176,26 @@ internal sealed partial class LinuxProcessPlatform : IProcessPlatform
         }
         catch (OperationCanceledException)
         {
-            TryForwardSignal(childPid, SigTerm);
+            TryForwardSignal(process, SigTerm);
             throw;
         }
     }
 
-    private static void TryForwardSignal(int pid, int signal)
+    private static void TryForwardSignal(Process process, int signal)
     {
-        if (pid > 0)
+        try
         {
-            _ = Kill(pid, signal);
+            if (!process.HasExited)
+            {
+                int pid = process.Id;
+                if (pid > 0)
+                {
+                    _ = Kill(pid, signal);
+                }
+            }
+        }
+        catch (InvalidOperationException)
+        {
         }
     }
 
@@ -249,10 +231,13 @@ internal sealed partial class LinuxProcessPlatform : IProcessPlatform
             string[] parts = line.Split(':');
             if (parts.Length >= 6
                 && (string.Equals(parts[0], callerKey, StringComparison.Ordinal)
-                    || string.Equals(parts[2], callerKey, StringComparison.Ordinal))
-                && !string.IsNullOrWhiteSpace(parts[5]))
+                    || string.Equals(parts[2], callerKey, StringComparison.Ordinal)))
             {
-                return parts[5];
+                string? home = ParsePasswdHomeDirectory(line);
+                if (home is not null)
+                {
+                    return home;
+                }
             }
         }
 
@@ -281,7 +266,6 @@ internal sealed partial class LinuxProcessPlatform : IProcessPlatform
                 FileName = "getent",
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
-                RedirectStandardError = true,
                 CreateNoWindow = true,
             };
             startInfo.ArgumentList.Add("passwd");
@@ -303,7 +287,7 @@ internal sealed partial class LinuxProcessPlatform : IProcessPlatform
             using var reader = new StringReader(output);
             return reader.ReadLine();
         }
-        catch
+        catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException)
         {
             return null;
         }

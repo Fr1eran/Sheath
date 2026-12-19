@@ -36,9 +36,6 @@ internal sealed class SingBoxConfigChecker(
         CancellationToken ct
     )
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(binaryPath);
-        ArgumentException.ThrowIfNullOrWhiteSpace(targetPath);
-
         string[] arguments = string.IsNullOrWhiteSpace(workingDirectory)
             ? ["check", targetFlag, targetPath]
             : ["check", targetFlag, targetPath, "-D", workingDirectory];

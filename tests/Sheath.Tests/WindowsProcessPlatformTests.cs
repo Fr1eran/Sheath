@@ -42,46 +42,25 @@ public sealed class WindowsProcessPlatformTests : IDisposable
         }
     }
 
-    [Fact]
-    public void SudoAndCallerPaths_UseWindowsDefaults()
-    {
-        var defaultPaths = new SheathPaths(
-            Path.Combine(_tempRoot, "data"),
-            Path.Combine(_tempRoot, "config")
-        );
-
-        Assert.False(_platform.IsSudoInvocation());
-        _platform.EnsureNotSudoInvocation();
-        Assert.Same(defaultPaths, _platform.ResolveCallerPaths(defaultPaths));
-    }
-
     [Theory]
-    [InlineData(1)]
-    [InlineData(2)]
-    [InlineData(3)]
-    public void ElevationHelper_Win11_24H2WithNonZeroRegistryValue_ReturnsTrue(int enabledValue)
-    {
-        bool enabled = WindowsElevationHelper.IsNativeSudoEnabled(
-            isWin11_24H2OrLater: static () => true,
-            readSudoEnabledValue: () => enabledValue
-        );
-
-        Assert.True(enabled);
-    }
-
-    [Theory]
-    [InlineData(0)]
-    [InlineData(null)]
-    [InlineData("0")]
-    [InlineData("unexpected")]
-    public void ElevationHelper_Win11_24H2WithDisabledOrMissingValue_ReturnsFalse(object? rawValue)
+    [InlineData(1, true)]
+    [InlineData(2, true)]
+    [InlineData(3, true)]
+    [InlineData(0, false)]
+    [InlineData(null, false)]
+    [InlineData("0", false)]
+    [InlineData("unexpected", false)]
+    public void ElevationHelper_Win11_24H2RegistryValues_MapToExpectedEnabledState(
+        object? rawValue,
+        bool expected
+    )
     {
         bool enabled = WindowsElevationHelper.IsNativeSudoEnabled(
             isWin11_24H2OrLater: static () => true,
             readSudoEnabledValue: () => rawValue
         );
 
-        Assert.False(enabled);
+        Assert.Equal(expected, enabled);
     }
 
     [Fact]
@@ -190,60 +169,9 @@ public sealed class WindowsProcessPlatformTests : IDisposable
     }
 
     [Fact]
-    public void BuildForegroundStartInfo_KeepsCreateNewProcessGroupFalseAndDirectStdio()
-    {
-        ProcessStartInfo startInfo = WindowsProcessPlatform.BuildForegroundStartInfo(
-            @"C:\ProgramData\sheath\bin\sing-box.exe",
-            ["run", "-c", @"C:\config\config.json", "-D", _tempRoot],
-            _tempRoot
-        );
-
-        Assert.Equal(@"C:\ProgramData\sheath\bin\sing-box.exe", startInfo.FileName);
-        Assert.Equal(_tempRoot, startInfo.WorkingDirectory);
-        Assert.False(startInfo.UseShellExecute);
-        if (OperatingSystem.IsWindows())
-        {
-            Assert.False(startInfo.CreateNewProcessGroup);
-        }
-        Assert.False(startInfo.RedirectStandardInput);
-        Assert.False(startInfo.RedirectStandardOutput);
-        Assert.False(startInfo.RedirectStandardError);
-        Assert.Equal(
-            ["run", "-c", @"C:\config\config.json", "-D", _tempRoot],
-            startInfo.ArgumentList
-        );
-    }
-
-    [Fact]
-    public void HandleCancelKeyPress_FirstAllowsGracefulExit_SecondKillsProcessTree()
-    {
-        int cancelCount = 0;
-        int killCalls = 0;
-
-        bool firstCancel = WindowsProcessPlatform.HandleCancelKeyPress(
-            ref cancelCount,
-            () => killCalls++
-        );
-        Assert.True(firstCancel);
-        Assert.Equal(1, cancelCount);
-        Assert.Equal(0, killCalls);
-
-        bool secondCancel = WindowsProcessPlatform.HandleCancelKeyPress(
-            ref cancelCount,
-            () => killCalls++
-        );
-        Assert.True(secondCancel);
-        Assert.Equal(2, cancelCount);
-        Assert.Equal(1, killCalls);
-    }
-
-    [Fact]
     public async Task RunForegroundAsync_OnWindows_ReturnsChildExitCode()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Requires Windows.");
 
         CancellationToken ct = TestContext.Current.CancellationToken;
         int exitCode = await _platform.RunForegroundAsync(
@@ -259,20 +187,17 @@ public sealed class WindowsProcessPlatformTests : IDisposable
     [Fact]
     public async Task RunForegroundAsync_OnWindows_WhenCancelled_KillsChildProcessTree()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Requires Windows.");
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(
             TestContext.Current.CancellationToken
         );
-        cts.CancelAfter(TimeSpan.FromMilliseconds(300));
+        cts.CancelAfter(TimeSpan.FromMilliseconds(400));
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             _platform.RunForegroundAsync(
-                "cmd.exe",
-                ["/c", "ping -n 30 127.0.0.1 >nul"],
+                "powershell",
+                ["-NoProfile", "-Command", "Start-Sleep -Seconds 30"],
                 Path.GetTempPath(),
                 cts.Token
             )

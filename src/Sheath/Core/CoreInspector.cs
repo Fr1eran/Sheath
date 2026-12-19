@@ -38,8 +38,6 @@ internal readonly record struct CoreVersion(
 
     internal static CoreVersion Parse(string rawVersion)
     {
-        ArgumentNullException.ThrowIfNull(rawVersion);
-
         var span = rawVersion.AsSpan();
         if (span.Length > 0 && span[0] is 'v' or 'V')
         {
@@ -273,7 +271,7 @@ internal sealed class CoreInspector(
         CancellationToken cancellationToken = default
     )
     {
-        await using FileStream stream = File.OpenRead(filePath);
+        await using FileStream stream = StoreHelper.OpenReadAsync(filePath);
         var hash = await SHA256.HashDataAsync(stream, cancellationToken);
         return Convert.ToHexStringLower(hash);
     }

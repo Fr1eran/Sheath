@@ -1,0 +1,44 @@
+<Project>
+    <PropertyGroup>
+        <BuildWindowsHost Condition="'$(BuildWindowsHost)' == ''">true</BuildWindowsHost>
+
+        <_IsWindowsTarget>false</_IsWindowsTarget>
+        <_IsWindowsTarget Condition="'$(RuntimeIdentifier)' != '' and $(RuntimeIdentifier.StartsWith('win-'))">true</_IsWindowsTarget>
+        <_IsWindowsTarget Condition="'$(RuntimeIdentifier)' == '' and $([MSBuild]::IsOSPlatform('Windows')) == 'true'">true</_IsWindowsTarget>
+
+        <_ZigTarget>x86_64-windows</_ZigTarget>
+        <_ZigTarget Condition="'$(RuntimeIdentifier)' == 'win-arm64'">aarch64-windows</_ZigTarget>
+        <_ZigTarget Condition="'$(RuntimeIdentifier)' == '' and '$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)' == 'Arm64'">aarch64-windows</_ZigTarget>
+
+        <_ZigOptimize>ReleaseSafe</_ZigOptimize>
+        <_ZigOptimize Condition="'$(Configuration)' == 'Debug' and '$(_IsPublishing)' != 'true'">Debug</_ZigOptimize>
+
+        <_WindowsHostDir>$(MSBuildThisFileDirectory)..\Sheath.WindowsHost</_WindowsHostDir>
+        <_WindowsHostBinary>$(_WindowsHostDir)\zig-out\bin\sheath-host.exe</_WindowsHostBinary>
+    </PropertyGroup>
+
+    <Target Name="BuildWindowsHost"
+            BeforeTargets="AssignTargetPaths;Build;Publish"
+            Condition="'$(BuildWindowsHost)' == 'true' and '$(_IsWindowsTarget)' == 'true'">
+        <Exec WorkingDirectory="$(_WindowsHostDir)"
+              Command="zig build -Doptimize=$(_ZigOptimize) -Dtarget=$(_ZigTarget) &quot;-Dversion=$(Version)&quot;" />
+    </Target>
+
+    <Target Name="CopyWindowsHostToOutput"
+            AfterTargets="Build"
+            DependsOnTargets="BuildWindowsHost"
+            Condition="'$(BuildWindowsHost)' == 'true' and '$(_IsWindowsTarget)' == 'true'">
+        <Copy SourceFiles="$(_WindowsHostBinary)"
+              DestinationFolder="$(OutDir)"
+              SkipUnchangedFiles="true" />
+    </Target>
+
+    <Target Name="CopyWindowsHostToPublish"
+            AfterTargets="Publish"
+            DependsOnTargets="BuildWindowsHost"
+            Condition="'$(BuildWindowsHost)' == 'true' and '$(_IsWindowsTarget)' == 'true'">
+        <Copy SourceFiles="$(_WindowsHostBinary)"
+              DestinationFolder="$(PublishDir)"
+              SkipUnchangedFiles="true" />
+    </Target>
+</Project>

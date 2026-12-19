@@ -85,7 +85,7 @@ internal static class ArchiveExtractor
         CancellationToken ct
     )
     {
-        await using var fs = File.OpenRead(archivePath);
+        await using var fs = StoreHelper.OpenReadAsync(archivePath);
         await using var archive = new ZipArchive(fs, ZipArchiveMode.Read);
 
         var tracker = new TopLevelFolderTracker();
@@ -120,7 +120,7 @@ internal static class ArchiveExtractor
             Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
 
             await using Stream entryStream = await entry.OpenAsync(ct);
-            await using FileStream outStream = File.Create(targetPath);
+            await using FileStream outStream = StoreHelper.OpenCreateAsync(targetPath);
             await entryStream.CopyToAsync(outStream, ct);
 
             extractedFiles.Add(targetPath);
@@ -136,7 +136,7 @@ internal static class ArchiveExtractor
         CancellationToken ct
     )
     {
-        await using var fs = File.OpenRead(archivePath);
+        await using var fs = StoreHelper.OpenReadAsync(archivePath);
         await using var gzip = new GZipStream(fs, CompressionMode.Decompress);
         await using var tar = new TarReader(gzip);
 
@@ -161,7 +161,7 @@ internal static class ArchiveExtractor
             );
             Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
 
-            await using var outStream = File.Create(targetPath);
+            await using var outStream = StoreHelper.OpenCreateAsync(targetPath);
             if (entry.DataStream is not null)
             {
                 await entry.DataStream.CopyToAsync(outStream, ct);
