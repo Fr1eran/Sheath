@@ -26,11 +26,16 @@ jobs:
             rid: linux-x64
           - os: ubuntu-24.04-arm
             rid: linux-arm64
+          - os: windows-2025
+            rid: win-x64
+          - os: windows-11-arm
+            rid: win-arm64
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Resolve tag and version
+        shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
@@ -45,8 +50,20 @@ jobs:
           echo "TAG=${TAG}" >> "$GITHUB_ENV"
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
 
-      - name: Install NativeAOT dependencies
+      - name: Install NativeAOT dependencies (Linux)
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
+
+      - name: Setup Zig (Windows)
+        if: runner.os == 'Windows'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.1'
+
+      - name: Run Zig host tests (Windows)
+        if: runner.os == 'Windows'
+        working-directory: src/Sheath.WindowsHost
+        run: zig build test --summary all
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
@@ -59,7 +76,8 @@ jobs:
       - name: Publish NativeAOT (${{ matrix.rid }})
         run: dotnet publish src/Sheath/Sheath.csproj -c Release -r ${{ matrix.rid }} -p:Version=${{ env.VERSION }} -o publish/${{ matrix.rid }}
 
-      - name: Package tarball and checksum
+      - name: Package tarball and checksum (Linux)
+        if: runner.os == 'Linux'
         env:
           RID: ${{ matrix.rid }}
         run: |
@@ -82,6 +100,39 @@ jobs:
             cd "$OUT_DIR"
             sha256sum "$TARBALL" > "${TARBALL}.sha256"
           )
+
+      - name: Package zip and checksum (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RID: ${{ matrix.rid }}
+        run: |
+          $stageDir = "dist/stage-$env:RID"
+          $outDir = "dist/out"
+          $zipName = "sheath-$env:TAG-$env:RID.zip"
+
+          $cliBin = "publish/$env:RID/sheath.exe"
+          $hostBin = "publish/$env:RID/sheath-host.exe"
+          if (-not (Test-Path $cliBin))  { throw "Missing published binary: $cliBin" }
+          if (-not (Test-Path $hostBin)) { throw "Missing published binary: $hostBin" }
+
+          & $cliBin --version
+          if ($LASTEXITCODE -ne 0) { throw "sheath.exe --version failed with exit code $LASTEXITCODE" }
+          & $hostBin --version
+          if ($LASTEXITCODE -ne 0) { throw "sheath-host.exe --version failed with exit code $LASTEXITCODE" }
+
+          New-Item -ItemType Directory -Path $stageDir, $outDir -Force | Out-Null
+          Copy-Item $cliBin "$stageDir/sheath.exe"
+          Copy-Item $hostBin "$stageDir/sheath-host.exe"
+          Copy-Item LICENSE "$stageDir/LICENSE"
+          Copy-Item README.md "$stageDir/README.md"
+
+          $zipPath = Join-Path $outDir $zipName
+          Compress-Archive -Path "$stageDir/*" -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Set-Content -Path "$zipPath.sha256" -Encoding ASCII -NoNewline
+          "`n" | Add-Content -Path "$zipPath.sha256" -Encoding ASCII -NoNewline
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
@@ -107,7 +158,9 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: 'artifacts/*.tar.gz'
+          subject-path: |
+            artifacts/*.tar.gz
+            artifacts/*.zip
 
       - name: Resolve release metadata
         id: meta
@@ -139,3 +192,5 @@ jobs:
           files: |
             artifacts/*.tar.gz
             artifacts/*.tar.gz.sha256
+            artifacts/*.zip
+            artifacts/*.zip.sha256

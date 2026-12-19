@@ -4,11 +4,13 @@
 
 ---
 
-## 安装（Linux）
+## 安装
 
-当前提供 `linux-x64` 与 `linux-arm64` 预编译 NativeAOT 二进制包。
+当前提供 `linux-x64`、`linux-arm64`、`win-x64` 与 `win-arm64` 四架构预编译 NativeAOT 二进制包。
 
-### 方式一：一键脚本安装（推荐）
+### Linux
+
+#### 方式一：一键脚本安装（推荐）
 
 默认安装最新正式版至 `/usr/local/bin`（目录不可写时会自动通过 `sudo` 安装，使 `sudo sheath` 开箱即用）：
 
@@ -29,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/Fr1eran/Sheath/main/scripts/install
 curl -fsSL https://raw.githubusercontent.com/Fr1eran/Sheath/main/scripts/install.sh | sh -s -- --dir "$HOME/.local/bin"
 ```
 
-### 方式二：手动下载与校验
+#### 方式二：手动下载与校验
 
 从 [GitHub Releases](https://github.com/Fr1eran/Sheath/releases) 下载对应架构的压缩包与 `.sha256` 校验文件（以 `v0.1.0` /
 `linux-x64` 为例）：
@@ -48,6 +50,36 @@ gh attestation verify sheath-v0.1.0-linux-x64.tar.gz --repo Fr1eran/Sheath
 # 3. 解压并安装到 PATH 目录
 tar -xzf sheath-v0.1.0-linux-x64.tar.gz sheath
 sudo install -Dm755 sheath /usr/local/bin/sheath
+```
+
+### Windows
+
+Windows 发布包同时包含 `sheath.exe`（CLI）与 `sheath-host.exe`（Session 0 原生服务宿主），二者需保持在同一目录。
+
+#### 方式一：PowerShell 一键安装（推荐）
+
+默认安装最新正式版至 `%LOCALAPPDATA%\Programs\sheath\` 并自动加入用户 `PATH`：
+
+```powershell
+irm https://raw.githubusercontent.com/Fr1eran/Sheath/main/scripts/install.ps1 | iex
+```
+
+常用参数与环境变量（`-Version` / `SHEATH_VERSION`、`-Dir` / `SHEATH_INSTALL_DIR`）：
+
+```powershell
+# 指定版本安装（先设环境变量再管道执行）
+$env:SHEATH_VERSION = "v0.1.0"
+irm https://raw.githubusercontent.com/Fr1eran/Sheath/main/scripts/install.ps1 | iex
+```
+
+#### 方式二：手动下载与校验
+
+从 [GitHub Releases](https://github.com/Fr1eran/Sheath/releases) 下载 `sheath-<tag>-win-x64.zip`（或 `win-arm64`）及对应 `.sha256` 文件，校验后将 `sheath.exe` 与 `sheath-host.exe` 一起解压至 `PATH` 目录：
+
+```powershell
+Get-FileHash sheath-v0.1.0-win-x64.zip -Algorithm SHA256
+# （可选）使用 GitHub CLI 校验构建来源证明
+gh attestation verify sheath-v0.1.0-win-x64.zip --repo Fr1eran/Sheath
 ```
 
 ---
@@ -90,12 +122,11 @@ sheath run -C /path/to/confdir -D /path/to/workdir
 sudo sheath run -c /path/to/config.json
 ```
 
-### 3. 安装与管理 `systemd` 系统服务
+### 3. 安装与管理系统服务
 
-`sheath service` 统一以系统级 `systemd` 服务运行（`/etc/systemd/system/sheath.service`，需 `sudo`）：
-
-- `service install` 会先校验配置，再将配置文件或目录**只读复制镜像**到 `/etc/sheath/config/`（绝不修改用户原始 JSON/JSONC 内容），同时将当前 `sing-box` 内核复制锁定到 `/usr/local/libexec/sheath/sing-box`，并授予与官方 `sing-box.service` 一致的 Capabilities（`CAP_NET_ADMIN`、`CAP_NET_RAW`、`CAP_NET_BIND_SERVICE`、`CAP_SYS_PTRACE`、`CAP_DAC_READ_SEARCH`）。
-- 修改原始配置文件后，重新执行 `sudo sheath service install -c <path>`（或 `-C <dir>`）同步配置镜像，再运行 `sudo sheath service restart` 生效。
+- **Linux（`systemd`）**：以系统级服务运行（`/etc/systemd/system/sheath.service`，需 `sudo`），配置只读复制镜像至 `/etc/sheath/config/`，内核复制锁定至 `/usr/local/libexec/sheath/sing-box`，日志由 `journald` 提供。
+- **Windows（Win32 SCM + `sheath-host.exe`）**：以系统服务 `sheath` 运行（需管理员终端或 Win11 原生 `sudo`），配置只读复制镜像至 `%ProgramData%\sheath\config\`，内核与宿主锁定至 `%ProgramData%\sheath\bin\` 并收紧 DACL（仅 `SYSTEM` / `Administrators` 可写，普通用户只读），日志轮转写入 `%ProgramData%\sheath\state\sing-box.log`。
+- 修改原始配置文件后，重新执行 `service install -c <path>`（或 `-C <dir>`）同步配置镜像，再执行 `service restart`（Windows 替换运行中服务时会先停止，随后执行 `service start`）生效。
 
 ```sh
 # 安装并启用系统级服务（支持 -c <file> 或 -C <dir>）
@@ -117,6 +148,8 @@ sudo sheath service remove -y
 
 ## 卸载
 
+### Linux
+
 使用 `scripts/uninstall.sh` 卸载 `sheath`（**请以普通用户身份运行，切勿使用 `sudo sh`**；脚本在需要移除系统级服务、系统目录二进制、`/var/lib/sheath` 或 `/etc/sheath` 时会自动调用 `sudo`）：
 
 ```sh
@@ -133,6 +166,21 @@ curl -fsSL https://raw.githubusercontent.com/Fr1eran/Sheath/main/scripts/uninsta
 ```sh
 # 非交互式卸载并清理 sheath 托管数据
 curl -fsSL https://raw.githubusercontent.com/Fr1eran/Sheath/main/scripts/uninstall.sh | sh -s -- --purge -y
+```
+
+### Windows
+
+使用 `scripts/uninstall.ps1` 卸载 `sheath`（自动先移除已安装的 Windows 服务 `sheath`，再删除 `sheath.exe` / `sheath-host.exe` 并清理用户 `PATH`）：
+
+```powershell
+irm https://raw.githubusercontent.com/Fr1eran/Sheath/main/scripts/uninstall.ps1 | iex
+```
+
+若需非交互卸载并清理 `%LOCALAPPDATA%\sheath`、`%APPDATA%\sheath` 与 `%ProgramData%\sheath`（不会触碰用户手写的 `sing-box` 配置文件）：
+
+```powershell
+# 若已安装系统服务或需清理 %ProgramData%\sheath，请在管理员 PowerShell（或启用 Win11 原生 sudo）下执行
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Fr1eran/Sheath/main/scripts/uninstall.ps1))) -Purge -Yes
 ```
 
 ---

@@ -287,7 +287,7 @@ sheath
 - **M4 验收门禁（DoD）**：
   - GitHub Actions Linux 双架构 NativeAOT 构建、`dotnet test` 与 Release Attestation 全部通过；通过 `install.sh` 部署后可完整跑通 `core`、`run` 与 `service` 链路。
 
-### **M5：Windows 全量支持、独立 Zig 宿主与四端交付**
+### **M5：Windows 全量支持、独立 Zig 宿主与四端交付（已完成）**
 
 #### **M5a：跨平台底座、Windows CI 与纯 BCL 前台**
 - **交付范围**：
