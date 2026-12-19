@@ -124,6 +124,7 @@ public sealed class ServiceManagerTests : IDisposable
             manager.StopAsync(TimeSpan.FromSeconds(5), false, false, ct)
         );
         Assert.Equal(ExitCodes.ServiceUnavailable, stopEx.ExitCode);
+        Assert.Equal(ServiceManager.FormatInstallFirstHint(), stopEx.Hint);
 
         CliCommandException removeEx = await Assert.ThrowsAsync<CliCommandException>(() =>
             manager.RemoveAsync(ct)
@@ -259,6 +260,97 @@ public sealed class ServiceManagerTests : IDisposable
         Assert.False(File.Exists(_paths.SystemServiceManifestPath));
         Assert.False(Directory.Exists(_paths.SystemConfigDir));
         Assert.False(Directory.Exists(Path.GetDirectoryName(_paths.SystemConfigDir)!));
+    }
+
+    [Fact]
+    public void FormatInstallFirstHint_AdaptsToPlatformAndWindowsNativeSudo()
+    {
+        string linuxHint = ServiceManager.FormatInstallFirstHint(
+            isWindows: false,
+            windowsNativeSudoEnabled: false
+        );
+        Assert.Equal(
+            "Run 'sudo sheath service install (-c <file> | -C <dir>)' first.",
+            linuxHint
+        );
+
+        string winSudoHint = ServiceManager.FormatInstallFirstHint(
+            isWindows: true,
+            windowsNativeSudoEnabled: true
+        );
+        Assert.Contains(
+            "sudo sheath service install (-c <file> | -C <dir>)",
+            winSudoHint,
+            StringComparison.Ordinal
+        );
+        Assert.Contains("Administrator", winSudoHint, StringComparison.Ordinal);
+
+        string winNoSudoHint = ServiceManager.FormatInstallFirstHint(
+            isWindows: true,
+            windowsNativeSudoEnabled: false
+        );
+        Assert.DoesNotContain("sudo", winNoSudoHint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(
+            "sheath service install (-c <file> | -C <dir>)",
+            winNoSudoHint,
+            StringComparison.Ordinal
+        );
+        Assert.Contains("Administrator", winNoSudoHint, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FormatCoreDriftWarning_AdaptsToPlatformAndWindowsNativeSudo()
+    {
+        const string serviceSha = "111111111111aaaa";
+        const string activeSha = "222222222222bbbb";
+
+        string linuxWarning = ServiceManager.FormatCoreDriftWarning(
+            serviceSha,
+            activeSha,
+            "/etc/sheath/config/config.json",
+            isConfigDirectory: false,
+            isWindows: false,
+            windowsNativeSudoEnabled: false
+        );
+        Assert.Equal(
+            "Core drift detected: system service is locked to SHA-256 111111111111, "
+            + "while active core is 222222222222. "
+            + "Re-run 'sudo sheath service install -c /etc/sheath/config/config.json' to update.",
+            linuxWarning
+        );
+
+        string winSudoWarning = ServiceManager.FormatCoreDriftWarning(
+            serviceSha,
+            activeSha,
+            @"C:\ProgramData\sheath\config",
+            isConfigDirectory: true,
+            isWindows: true,
+            windowsNativeSudoEnabled: true
+        );
+        Assert.Contains("Core drift detected", winSudoWarning, StringComparison.Ordinal);
+        Assert.Contains(
+            @"sudo sheath service install -C C:\ProgramData\sheath\config",
+            winSudoWarning,
+            StringComparison.Ordinal
+        );
+        Assert.Contains("Administrator", winSudoWarning, StringComparison.Ordinal);
+
+        string winNoSudoWarning = ServiceManager.FormatCoreDriftWarning(
+            serviceSha,
+            activeSha,
+            @"C:\ProgramData\sheath\config\config.json",
+            isConfigDirectory: false,
+            isWindows: true,
+            windowsNativeSudoEnabled: false
+        );
+        Assert.Contains("Core drift detected", winNoSudoWarning, StringComparison.Ordinal);
+        Assert.DoesNotContain("sudo", winNoSudoWarning, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(
+            @"sheath service install -c C:\ProgramData\sheath\config\config.json",
+            winNoSudoWarning,
+            StringComparison.Ordinal
+        );
+        Assert.Contains("Administrator", winNoSudoWarning, StringComparison.Ordinal);
     }
 
     private ServiceManager CreateManager(

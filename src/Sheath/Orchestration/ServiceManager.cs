@@ -1,6 +1,7 @@
 using Sheath.Cli;
 using Sheath.Core;
 using Sheath.Platform;
+using Sheath.Platform.Windows;
 
 namespace Sheath.Orchestration;
 
@@ -118,7 +119,7 @@ internal sealed class ServiceManager(
             throw new CliCommandException(
                 ExitCodes.ServiceUnavailable,
                 "Sheath service is not installed.",
-                "Run 'sudo sheath service install (-c <file> | -C <dir>)' first."
+                FormatInstallFirstHint()
             );
         }
     }
@@ -216,7 +217,7 @@ internal sealed class ServiceManager(
             throw new CliCommandException(
                 ExitCodes.ServiceUnavailable,
                 "Service manifest was not found.",
-                "Run 'sudo sheath service install (-c <file> | -C <dir>)' first."
+                FormatInstallFirstHint()
             );
         }
 
@@ -312,12 +313,12 @@ internal sealed class ServiceManager(
             return null;
         }
 
-        string configFlag = manifest.IsConfigDirectory ? "-C" : "-c";
-        string installCommand = $"sudo sheath service install {configFlag} {manifest.ConfigPath}";
-
-        string warning =
-            $"Core drift detected: system service is locked to SHA-256 {ShortSha(manifest.CoreSha256)}, " +
-            $"while active core is {ShortSha(activeSha256)}. Re-run '{installCommand}' to update.";
+        string warning = FormatCoreDriftWarning(
+            manifest.CoreSha256,
+            activeSha256,
+            manifest.ConfigPath,
+            manifest.IsConfigDirectory
+        );
 
         return new CoreDriftInfo(
             manifest.CoreSha256,
@@ -360,6 +361,54 @@ internal sealed class ServiceManager(
         return hasFile
             ? (Path.GetFullPath(configFilePath!.Trim()), false)
             : (Path.GetFullPath(configDirectoryPath!.Trim()), true);
+    }
+
+    internal static string FormatInstallFirstHint() =>
+        FormatInstallFirstHint(
+            OperatingSystem.IsWindows(),
+            OperatingSystem.IsWindows() && WindowsElevationHelper.IsNativeSudoEnabled()
+        );
+
+    internal static string FormatInstallFirstHint(bool isWindows, bool windowsNativeSudoEnabled)
+    {
+        const string installCommand = "sheath service install (-c <file> | -C <dir>)";
+        return isWindows
+            ? WindowsElevationHelper.BuildElevationHint(installCommand, windowsNativeSudoEnabled)
+            : $"Run 'sudo {installCommand}' first.";
+    }
+
+    internal static string FormatCoreDriftWarning(
+        string serviceCoreSha256,
+        string activeCoreSha256,
+        string configPath,
+        bool isConfigDirectory
+    ) =>
+        FormatCoreDriftWarning(
+            serviceCoreSha256,
+            activeCoreSha256,
+            configPath,
+            isConfigDirectory,
+            OperatingSystem.IsWindows(),
+            OperatingSystem.IsWindows() && WindowsElevationHelper.IsNativeSudoEnabled()
+        );
+
+    internal static string FormatCoreDriftWarning(
+        string serviceCoreSha256,
+        string activeCoreSha256,
+        string configPath,
+        bool isConfigDirectory,
+        bool isWindows,
+        bool windowsNativeSudoEnabled
+    )
+    {
+        string configFlag = isConfigDirectory ? "-C" : "-c";
+        string baseCommand = $"sheath service install {configFlag} {configPath}";
+        string guidance = isWindows
+            ? WindowsElevationHelper.BuildElevationHint(baseCommand, windowsNativeSudoEnabled)
+            : $"Re-run 'sudo {baseCommand}' to update.";
+
+        return $"Core drift detected: system service is locked to SHA-256 {ShortSha(serviceCoreSha256)}, " +
+               $"while active core is {ShortSha(activeCoreSha256)}. {guidance}";
     }
 
     private static string ShortSha(string sha256) =>

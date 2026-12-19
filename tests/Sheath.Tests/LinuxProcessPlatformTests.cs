@@ -65,6 +65,8 @@ public sealed class LinuxProcessPlatformTests : IDisposable
     [Fact]
     public void EnsureStateDirectoryWritable_ThrowsWithHintForReadOnlyFile()
     {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "Requires Linux libc access() and POSIX file modes.");
+
         string missingDir = Path.Combine(_tempRoot, "missing");
         _platform.EnsureStateDirectoryWritable(missingDir);
 
@@ -93,6 +95,8 @@ public sealed class LinuxProcessPlatformTests : IDisposable
     [Fact]
     public async Task RunForegroundAsync_ReturnsProcessExitCode()
     {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "Requires Linux /bin/sh and POSIX signal handling.");
+
         CancellationToken ct = TestContext.Current.CancellationToken;
 
         int exitCode = await _platform.RunForegroundAsync(

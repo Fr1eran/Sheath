@@ -9,11 +9,11 @@
 | 层级             | 选型                                                                                | 关键约束与说明                                                                                                                                                                                                                                                                  |
 |:-----------------|:------------------------------------------------------------------------------------|:--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | **CLI 主程序**   | `.NET 10 LTS` (`net10.0`, C# 14) + **NativeAOT**                                    | 开启 `PublishAot=true`、`TrimMode=full`、`EnableAotAnalyzer=true`、`EnableTrimAnalyzer=true`、`InvariantGlobalization=true`（无 `libicu` 依赖）、`TreatWarningsAsErrors=true`、`AllowUnsafeBlocks=true` 与 `[assembly: DisableRuntimeMarshalling]`                              |
-| **Win 服务宿主** | **Modern C++20**（`MSVC /MT` + `CMake` + 单文件 `nlohmann/json`）                   | M5 引入的独立极薄宿主 `sheath-host.exe`（位于 `src/Sheath.WindowsHost/`）；复用 NativeAOT 已有的 MSVC 工具链，静态链接 CRT（零 VC++ Redist 依赖），仅依赖 `<windows.h>` 与 vendored `json.hpp`，由 `Sheath.csproj` 条件 MSBuild Target 自动联动 CMake 构建并拷贝至输出/发布目录 |
+| **Win 服务宿主** | **Zig `0.17.1`**（`ReleaseSafe` + 零外部依赖 + 手写最小 `win32.zig`）               | M5 引入的独立极薄宿主 `sheath-host.exe`（位于 `src/Sheath.WindowsHost/`）；锁定 Zig `0.17.1` 工具链，使用标准库 `std.json` 与手写最小 `win32.zig`（仅声明所需 ~15 个 Win32 API 与结构体，零第三方包与 Windows SDK 依赖），以 `-Doptimize=ReleaseSafe` 静态编译（零 VC++ Redist 依赖），由 `Sheath.csproj` 条件 MSBuild Target 自动联动 `zig build`（传入目标架构与 `-Dversion=$(Version)`）并拷贝至输出/发布目录 |
 | **CLI 解析层**   | `System.CommandLine` `3.0.1`                                                        | 原生兼容 AOT/裁剪；提供全局 `-y/--yes`；禁止全局 `--bin` 绕过内核发现；静态补全脚本留待 Post-M5 扩展（不使用 `dotnet-suggest`）                                                                                                                                                 |
 | **终端渲染层**   | `Spectre.Console`（仅核心渲染）                                                     | **严禁引入 `Spectre.Console.Cli`**、`AnsiConsole.WriteException()` 与静态 `AnsiConsole.*` 全局调用；所有输出经 `CliOutput` 封装；`CanPrompt => IsInteractive && !Console.IsInputRedirected`；严禁跨阶段嵌套组件                                                                 |
 | **配置与序列化** | STJ 源生成                                                                          | 原生 `sing-box` JSON/JSONC 配置完全由用户自行维护，Sheath 仅以 `-c`/`-C` 只读引用，合法性预检统一交由 `SingBoxConfigChecker`（外部 `sing-box check`）；内部清单用 `[JsonSerializable]` + `AllowDuplicateProperties = false`                                                     |
-| **原生互操作**   | **BCL 优先** + Linux `[LibraryImport]` + M5 `Microsoft.Windows.CsWin32`（仅控制面） | Linux 全链路仅用 .NET 10 BCL + `ProcessRunner`；M5 Windows 控制面引入 `CsWin32`（`CsWin32RunAsBuildTask=true` + `"allowMarshaling": false`）+ `SafeScHandle` 封装 SCM 操作；Session 0 托管循环与 Job Object 下沉至 C++20 `sheath-host.exe`                                      |
+| **原生互操作**   | **BCL 优先** + Linux `[LibraryImport]` + M5 `Microsoft.Windows.CsWin32`（仅控制面） | Linux 全链路仅用 .NET 10 BCL + `ProcessRunner`；M5 Windows 控制面引入 `CsWin32`（`CsWin32RunAsBuildTask=true` + `"allowMarshaling": false`）+ `SafeScHandle` 封装 SCM 操作；Session 0 托管循环与 Job Object 下沉至 Zig `sheath-host.exe`                                       |
 | **测试框架**     | `xunit.v3` + `Microsoft.Testing.Platform`                                           | `tests/Sheath.Tests` 通过 `global.json` 启用 MTP 运行器                                                                                                                                                                                                                         |
 | **显式禁用依赖** | —                                                                                   | 禁用 `Microsoft.Extensions.Hosting`、`System.ServiceProcess.ServiceController`（会拖入 `EventLog`）、`Spectre.Console.Cli`、`Mono.Posix`（破坏 NativeAOT）                                                                                                                      |
 
@@ -22,14 +22,14 @@
 | 里程碑 | 能力触点                                                                 | 实现机制                                                   | 边界与说明                                                                                                                                                                                                                                                                                                             |
 |:-------|:-------------------------------------------------------------------------|:-----------------------------------------------------------|:-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | **M1** | Linux `+x` 权限、扁平版本库与配置预检                                    | **纯 .NET BCL**                                            | `File.SetUnixFileMode`（`UnixFileMode`）、`HttpClient`、`ProcessRunner`；无 `current` 目录符号链接（由 `manifest.json` 解析 `current_version`）；`SingBoxConfigChecker` 调内核 `sing-box check`                                                                                                                        |
-| **M2** | 纯前台运行（`run`）                                                      | **纯 .NET BCL**                                            | 前台使用 `PosixSignalRegistration.Create`（Windows 使用 `Console.CancelKeyPress` + `ProcessStartInfo.CreateNewProcessGroup = true`）透传信号与子进程退出码；Linux 支持 `sudo sheath run`（只读定位调用者内核并隔离临时 `-D`）；Windows 需 TUN 时由用户在管理员终端或原生 `sudo` 下运行                                 |
+| **M2** | 纯前台运行（`run`）                                                      | **纯 .NET BCL**                                            | 前台使用 `PosixSignalRegistration.Create`（Windows 使用 `Console.CancelKeyPress` 设 `e.Cancel = true`，不设 `CreateNewProcessGroup = true` 以自然透传 `CTRL_C_EVENT` 优雅关闭 TUN，二次 `Ctrl+C` 回退 `Kill(entireProcessTree: true)`）透传信号与子进程退出码；Linux 支持 `sudo sheath run`（只读定位调用者内核并隔离临时 `-D`）；Windows 需 TUN 时由用户在管理员终端或原生 `sudo` 下运行 |
 | **M3** | Linux 权限与 UID 检测                                                    | **BCL 优先**，按需 `[LibraryImport("libc")]`               | 首选 `Environment.IsPrivilegedProcess`（`geteuid() == 0`）；仅在 `SUDO_UID`/CLI 探测不足时补充手写 `[LibraryImport("libc")]`                                                                                                                                                                                           |
 | **M3** | `systemd` / SELinux / `journalctl`                                       | **`ProcessRunner` + BCL 文件 API**                         | 调用 `systemctl`、`journalctl`、`getenforce`/`restorecon`；不生成 Polkit `.rules`（统一要求 `sudo`），不直接 P/Invoke `libsystemd.so` / `libselinux.so`                                                                                                                                                                |
 | **M4** | Linux GitHub Releases 自动化交付                                         | **GitHub Actions + Shell 脚本**                            | 双架构（`linux-x64` / `linux-arm64`）NativeAOT `.tar.gz` + `.sha256` + Attestation + `install.sh` / `uninstall.sh`                                                                                                                                                                                                     |
 | **M5** | Windows 11 24H2+ 原生 `sudo` 探测与提权提示                              | **纯 .NET BCL**                                            | `Environment.IsPrivilegedProcess`、`OperatingSystem.IsWindowsVersionAtLeast(10, 0, 26100)` + 只读查询 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Sudo\Enabled`；仅在退出码 `4` 提示中给出精准引导，不内置修改系统开关的命令                                                                                       |
 | **M5** | Windows 服务控制面（`service install/remove/start/stop/restart/status`） | **C# `CsWin32`** + `SafeScHandle`                          | `OpenSCManagerW`、`CreateServiceW`、`ChangeServiceConfigW`、`ChangeServiceConfig2W`、`OpenServiceW`、`StartServiceW`、`ControlService`（含自定义控制码 `128` 触发强制停机）、`QueryServiceStatusEx`、`QueryServiceConfigW`、`DeleteService`；不涉及 `ServiceMain` 回调                                                 |
 | **M5** | `%ProgramData%\sheath\` 权限加固                                         | **BCL `DirectorySecurity` 或 `icacls.exe`（标准 SID）**    | 显式收紧 `bin\`、`config\` 与清单目录 DACL（仅 `SYSTEM` 与 `Administrators` 可写，普通用户只读）；优先验证 BCL ACL 在 NativeAOT 下零裁剪警告，否则通过 `ProcessRunner` 调 `icacls.exe` 搭配语言无关 SID（`*S-1-5-18`、`*S-1-5-32-544`、`*S-1-5-32-545`）                                                               |
-| **M5** | Win32 SCM 宿主、Session 0 控制台、Job Object 与轮转日志                  | **C++20 独立宿主 `sheath-host.exe`（原生 `<windows.h>`）** | 实现 `StartServiceCtrlDispatcherW`、`RegisterServiceCtrlHandlerExW`、`SetServiceStatus`、`AllocConsole`/`FreeConsole`、`SetConsoleCtrlHandler`、`GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT)`、`CreateJobObjectW`（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）、`CreateProcessW`（`CREATE_NEW_PROCESS_GROUP`）与大小轮转日志 |
+| **M5** | Win32 SCM 宿主、Session 0 控制台、Job Object 与轮转日志                  | **Zig 独立宿主 `sheath-host.exe`（手写最小 `win32.zig`）** | 实现 `StartServiceCtrlDispatcherW`、`RegisterServiceCtrlHandlerExW`、`SetServiceStatus`、`AllocConsole`/`FreeConsole`、`SetConsoleCtrlHandler`、`GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT)`、`CreateJobObjectW`（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）、`CreateProcessW`（`CREATE_NEW_PROCESS_GROUP`）与大小轮转日志 |
 | **M5** | Windows 服务日志读取（`service logs [-f] [-n]`）                         | **纯 .NET BCL**                                            | 以 `FileShare.ReadWrite \| FileShare.Delete` 只读读取 `%ProgramData%\sheath\state\sing-box.log`，支持倒序尾行与 `-f` 轮转感知追踪；彻底省去命名管道 IPC 与内存环形缓冲                                                                                                                                                 |
 
 ### 1.2 Spectre.Console 组件使用矩阵与非嵌套约束
@@ -63,7 +63,7 @@ Sheath/
 │   └── install.ps1 / uninstall.ps1  # (M5c) Windows PowerShell 安装与卸载脚本
 ├── src/
 │   ├── Sheath/
-│   │   ├── Sheath.csproj            # NativeAOT、TrimMode=full、TreatWarningsAsErrors（M5b 引入 CsWin32 与 CMake 联动 Target）
+│   │   ├── Sheath.csproj            # NativeAOT、TrimMode=full、TreatWarningsAsErrors（M5b 引入 CsWin32 与 Zig 构建联动 Target）
 │   │   ├── NativeMethods.txt        # (M5b) CsWin32 按需生成的 Windows SCM 控制面 API 白名单
 │   │   ├── NativeMethods.json       # (M5b) { "allowMarshaling": false }，兼容 DisableRuntimeMarshalling
 │   │   ├── Program.cs               # [assembly: DisableRuntimeMarshalling]、System.CommandLine 根命令装配
@@ -73,12 +73,14 @@ Sheath/
 │   │   └── Platform/
 │   │       ├── Linux/               # 提权运行（M2）；systemd 模板、journalctl 封装（M3）
 │   │       └── Windows/             # (M5a/M5b) 前台运行、Win11 sudo 探测、CsWin32 SCM 控制面与轮转日志读取
-│   └── Sheath.WindowsHost/          # (M5b) Modern C++20 独立 Windows 服务宿主（sheath-host.exe）
-│       ├── CMakeLists.txt           # MSVC /MT 静态链接构建（支持 x64 / ARM64）
-│       ├── main.cpp                 # --manifest / --version 参数解析与 StartServiceCtrlDispatcherW 入口
-│       ├── service_host.hpp/.cpp    # SCM 状态机、Session 0 私有控制台、Job Object、CTRL_BREAK_EVENT / 强杀停机
-│       ├── log_rotator.hpp/.cpp     # stdout/stderr 管道读取与 sing-box.log 大小轮转
-│       └── third_party/json.hpp     # Vendored nlohmann/json 单头文件（零外部包管理器）
+│   └── Sheath.WindowsHost/          # (M5b) Zig 0.17.1 独立 Windows 服务宿主（sheath-host.exe）
+│       ├── build.zig                # ReleaseSafe 静态构建（支持 x86_64/aarch64-windows、-Dversion 注入与 zig build test）
+│       └── src/
+│           ├── main.zig             # --manifest / --version 参数解析与 StartServiceCtrlDispatcherW 入口
+│           ├── win32.zig            # 零依赖手写最小 Win32 API 声明（SCM、Job Object、Console、Process）
+│           ├── manifest.zig         # 基于 std.json 的 service-manifest.json 只读解析与 schema 校验
+│           ├── service_host.zig     # SCM 状态机、Session 0 私有控制台、Job Object、CTRL_BREAK_EVENT / 强杀停机
+│           └── log_rotator.zig      # stdout/stderr 管道读取与 sing-box.log 大小轮转
 └── tests/Sheath.Tests/              # xunit.v3 单元测试与 AOT/行为契约验证
 ```
 
@@ -188,7 +190,7 @@ sheath
 
 ### 3.4 Windows `sheath.exe` ↔ `sheath-host.exe` 接口契约（M5）
 
-`sheath.exe`（C# 控制面）与 `sheath-host.exe`（C++20 后台宿主）之间无 IPC 协议，完全通过 SCM 与静态文件解耦：
+`sheath.exe`（C# 控制面）与 `sheath-host.exe`（Zig 后台宿主）之间无 IPC 协议，完全通过 SCM 与静态文件解耦：
 
 1. **服务名与启动命令行**：
     - SCM 服务名固定为 `sheath`。
@@ -225,8 +227,7 @@ sheath
       `dwWin32ExitCode = ERROR_SERVICE_SPECIFIC_ERROR (1066)` + `dwServiceSpecificExitCode`（透传子进程退出码），确保触发
       SCM 的 `SERVICE_CONFIG_FAILURE_ACTIONS` 自动重启。
 5. **宿主发现与部署**：
-    - 构建期由 `Sheath.csproj` 在 Windows 下通过条件 MSBuild Target 自动联动 CMake 编译并拷贝 `sheath-host.exe`
-      至输出/发布目录。
+    - 构建期由 `Sheath.csproj` 在 Windows 目标下通过条件 MSBuild Target 自动联动 `zig build`（传入目标架构与 `-Dversion=$(Version)`，Release/Publish 采用 `-Doptimize=ReleaseSafe`）编译并拷贝 `sheath-host.exe` 至输出/发布目录。
     - `sheath.exe` 在 `service install` 时从 `Environment.ProcessPath` 同级目录查找 `sheath-host.exe`；缺失则返回退出码
       `1` 并提示安装包不完整。
     - 若目标服务正在运行，`service install` 先停止服务再将 `sheath-host.exe` 与 `sing-box.exe` 原子复制至
@@ -286,7 +287,7 @@ sheath
 - **M4 验收门禁（DoD）**：
   - GitHub Actions Linux 双架构 NativeAOT 构建、`dotnet test` 与 Release Attestation 全部通过；通过 `install.sh` 部署后可完整跑通 `core`、`run` 与 `service` 链路。
 
-### **M5：Windows 全量支持、独立 C++20 宿主与四端交付**
+### **M5：Windows 全量支持、独立 Zig 宿主与四端交付**
 
 #### **M5a：跨平台底座、Windows CI 与纯 BCL 前台**
 - **交付范围**：
@@ -295,16 +296,16 @@ sheath
     2. 将 `windows-2025`（`win-x64`）和 `windows-11-arm`（`win-arm64`）接入 `.github/workflows/ci.yml`，第一时间跑通 Windows
        单元测试与 NativeAOT 零警告构建。
     3. 补齐 `WindowsProcessPlatform`（纯 BCL）：实现 `EnsureStateDirectoryWritable`、`RunForegroundAsync`（
-       `ProcessStartInfo.CreateNewProcessGroup = true` + `Console.CancelKeyPress` 信号与退出码透传），以及 Windows 11
+       `Console.CancelKeyPress` 设 `e.Cancel = true`，不设 `CreateNewProcessGroup = true` 让 `sing-box.exe` 自然接收 `CTRL_C_EVENT` 优雅关闭 TUN，二次 `Ctrl+C` 回退 `Kill(entireProcessTree: true)` 并透传退出码），以及 Windows 11
        24H2+ 原生 `sudo` 只读注册表探测（用于退出码 `4` 精准提示）。
     4. 补充 Windows 单元测试，验证 `.zip` 流式解压与 `CoreStore` 裁剪跳过被占用旧版本目录逻辑。
 - **M5a 验收门禁**：四架构 `ci.yml` 全绿；Windows 上可完整跑通 `core` 与前台 `run`（含管理员终端 / `sudo` TUN 调试）。
 
-#### **M5b：独立 C++20 宿主（`sheath-host.exe`）与 Windows SCM 控制面**
+#### **M5b：独立 Zig 宿主（`sheath-host.exe`）与 Windows SCM 控制面**
 
 - **交付范围**：
-    1. 新增 `src/Sheath.WindowsHost/`（Modern C++20 + MSVC `/MT` + `CMakeLists.txt` + vendored `nlohmann/json.hpp`），按第
-       3.4 节契约实现 `sheath-host.exe`：
+    1. 新增 `src/Sheath.WindowsHost/`（锁定 Zig `0.17.1` + `build.zig` + 标准库 `std.json` + 手写最小 `win32.zig`，发布采用 `-Doptimize=ReleaseSafe`），按第
+       3.4 节契约实现 `sheath-host.exe` 并编写 `zig build test` 单元测试（覆盖参数校验、清单解析与 `10 MiB` 日志轮转）：
         - Win32 SCM 托管循环（`StartServiceCtrlDispatcherW` / `RegisterServiceCtrlHandlerExW` / `SetServiceStatus`
           ，支持自定义控制码 `128` 触发强制停机）；
         - Session 0 私有控制台（`AllocConsole` / `SetConsoleCtrlHandler` / `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT)` /
@@ -313,7 +314,7 @@ sheath
         - 管道读取与 `state\sing-box.log` 大小轮转（`10 MiB` + 1 份 `.1` 备份，
           `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`）。
     2. 在 `Sheath.csproj` 引入 `Microsoft.Windows.CsWin32`（`CsWin32RunAsBuildTask=true` + `"allowMarshaling": false`）与条件
-       MSBuild CMake Target（自动构建并拷贝 `sheath-host.exe` 至输出/发布目录），实现 `WindowsServicePlatform`：
+       MSBuild Zig Target（自动联动 `zig build` 传入目标架构与 `-Dversion=$(Version)` 并拷贝 `sheath-host.exe` 至输出/发布目录），并在 Windows CI 节点（`windows-2025` / `windows-11-arm`）锁定安装 Zig `0.17.1` 运行 `zig build test`，实现 `WindowsServicePlatform`：
         - `service install`：管理员校验 → 若服务运行中则先优雅停止 → 原子复制锁定 `sing-box.exe` 与同级 `sheath-host.exe`
           至 `%ProgramData%\sheath\bin\`、镜像配置至 `%ProgramData%\sheath\config\` → 收紧 DACL（仅 `SYSTEM` /
           `Administrators` 可写，普通用户只读）→ 通过 `SafeScHandle` 注册/更新服务与失败自动重启策略 → 保持停止并提示执行
@@ -321,7 +322,7 @@ sheath
         - `service <start|stop|restart|remove|status|logs>`：打通预检先行、SCM 状态轮询、`--force`（先发控制码 `128` 触发
           `TerminateJobObject`，超时未退再 `Kill` 宿主兜底）、只读状态查询（运行时长取自宿主 PID，不伪造 `NRestarts`）与纯 BCL
           轮转感知日志跟踪。
-- **M5b 验收门禁**：`sheath-host.exe` 在 `x64` / `arm64` 零警告静态编译；C# 侧 NativeAOT + `CsWin32` 零裁剪/AOT
+- **M5b 验收门禁**：Windows CI（`x64` / `arm64`，锁定 Zig `0.17.1`）下 `zig build test` 通过且 `sheath-host.exe` 零警告 `ReleaseSafe` 静态编译；C# 侧 NativeAOT + `CsWin32` 零裁剪/AOT
   警告；双端契约测试通过。
 
 #### **M5c：真机 Session 0 验收、PowerShell 脚本与四架构 Release**
@@ -330,7 +331,7 @@ sheath
     1. 在**真实注册的 Windows Service（Session 0）**环境下完成端到端实测验收。
     2. 编写 `scripts/install.ps1` 与 `scripts/uninstall.ps1`（校验 `.sha256`、默认安装 `sheath.exe` 与 `sheath-host.exe` 至
        `%LOCALAPPDATA%\Programs\sheath\` 并加入用户 `PATH`；卸载前先调用 `sheath service remove`）。
-    3. 扩展 `.github/workflows/release.yml` 并入 `windows-2025`（`win-x64`）和 `windows-11-arm`（`win-arm64`），同时构建并打包
+    3. 扩展 `.github/workflows/release.yml` 并入 `windows-2025`（`win-x64`）和 `windows-11-arm`（`win-arm64`），锁定安装 Zig `0.17.1`，同时构建并打包
        `sheath.exe` + `sheath-host.exe` 为 `.zip` + `.sha256` + Release Attestation。
 - **M5c 最终验收门禁（DoD）**：
     - 真实 Session 0 服务下实测 `sheath service stop`：Wintun 网卡与路由在 `10s` 宽限期内正常回收，未触发强杀；

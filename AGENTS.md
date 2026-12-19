@@ -38,27 +38,22 @@
     - CLI 解析：`System.CommandLine` （静态补全脚本留待 M5 之后通过遍历 `RootCommand` 树按需扩展，不使用 `dotnet-suggest`）。
    - 终端渲染：仅使用 `Spectre.Console` 核心渲染库；在非 TTY 重定向场景下自动旁路富文本渲染。
    - **严格禁用**：`Spectre.Console.Cli`、`Microsoft.Extensions.Hosting`、`System.ServiceProcess.ServiceController`（会引入反射、体积膨胀或 `EventLog` 依赖）。
-3. **配置边界（手写零侵入 + 托管受控隔离）**：
-    - **用户手写配置（`-c / -C`）**：绝不生成、改写、合并或格式化用户的 `sing-box` JSON/JSONC 文件；配置校验完全委托外部
-      `sing-box check`。
-    - **托管配置（`sheath profile`）**：本地快照与远端原生 `sing-box` JSON/JSONC 订阅一律只读暂存，经 `sing-box check`
-      预检通过后以最小权限写入 `sheath` 专属托管目录，绝不改写或合并配置内容。
+3. **配置边界（绝对零侵入）**：
+   - Sheath 不提供内置配置托管或订阅管理；`run` 与 `service install` 仅通过 `-c <file>` 或 `-C <dir>` 只读引用用户手写配置。
+   - 绝不生成、改写、合并或格式化用户的 `sing-box` JSON/JSONC 文件；配置校验完全委托外部 `sing-box check`（`SingBoxConfigChecker`）。
+   - 系统服务部署（`service install`）时，仅将校验通过的用户配置原样只读复制镜像至系统受保护配置目录（Linux `/etc/sheath/config/`、Windows `%ProgramData%\sheath\config\`）。
 4. **序列化与原生互操作**：
    - 内部清单与状态报文一律使用 `System.Text.Json` 源生成器（`[JsonSerializable]`），并启用 `.NET 10` `AllowDuplicateProperties = false`（或 `JsonSerializerOptions.Strict`）。
-   - 原生互操作优先使用 .NET 10 BCL（如 `ProcessStartInfo.CreateNewProcessGroup`、`Process.SafeHandle`、
-     `Environment.IsPrivilegedProcess`、`PosixSignalRegistration`、`Directory.CreateSymbolicLink`、`UnixFileMode`、
-     `NamedPipeServerStreamAcl` 等，Windows 侧 `PipeSecurity`/ACL 需经 Windows NativeAOT CI 验证）；Windows P/Invoke（M1
-     NTFS Directory Junction、M4 Win32 SCM / Job Object / Console Control / 命名管道 SDDL 兜底等）统一采用
-     `Microsoft.Windows.CsWin32`（`<CsWin32RunAsBuildTask>true</CsWin32RunAsBuildTask>` + `NativeMethods.json`
-     `"allowMarshaling": false`），配合 `[assembly: DisableRuntimeMarshalling]` 与 `SafeHandle`；Linux 侧超出 BCL /
-     `ProcessRunner` 范围的原生调用采用手写 `[LibraryImport]` + `SafeHandle`。
+   - 原生互操作优先使用 .NET 10 BCL（如 `Process.SafeHandle`、`Environment.IsPrivilegedProcess`、`PosixSignalRegistration`、`UnixFileMode` 及纯 BCL 只读轮转日志追踪等）。
+   - Linux 侧全链路优先使用 BCL + `ProcessRunner`，超出范围的原生调用采用手写 `[LibraryImport]` + `SafeHandle`。
+   - Windows 侧控制面（Win32 SCM `OpenSCManagerW` / `CreateServiceW` / `ControlService` 等）统一采用 `Microsoft.Windows.CsWin32`（`<CsWin32RunAsBuildTask>true</CsWin32RunAsBuildTask>` + `NativeMethods.json` `"allowMarshaling": false`），配合 `[assembly: DisableRuntimeMarshalling]` 与 `SafeHandle`；Session 0 托管循环、Job Object、私有控制台与日志轮转下沉至独立的 **Zig `0.17.1`** 宿主 `sheath-host.exe`（`ReleaseSafe` 静态编译、标准库 `std.json`、手写最小 `win32.zig`，零第三方包与 Windows SDK 依赖）。
 5. **安全红线**：
-   - 零本地 HTTP/TCP 监听端口（防 DNS Rebinding）。
-   - 零接受外部动态 `bin_path` 或任意参数的提权 IPC 接口；采用“用户态自由演进 + 系统服务显式 `service re-pin` 锁定副本”模型：系统服务注册/更新时由管理员将已校验内核（及 Windows 托管宿主）复制并锁定 SHA-256 至系统受保护目录。
+   - 零本地 HTTP/TCP 监听端口（防 DNS Rebinding），零提权 IPC 通道。
+   - 采用“用户态自由演进 + 系统服务显式 `service install` 幂等锁定副本”模型：系统服务注册/更新时由管理员将已校验内核（及 Windows 托管宿主 `sheath-host.exe`）复制并锁定至系统受保护目录，配置只读镜像至系统配置目录。
    - Linux（Fedora 优先）：仅支持系统级 `systemd` 服务（对齐官方 `sing-box.service` 的 Capabilities：`CAP_NET_ADMIN`、
      `CAP_NET_RAW`、`CAP_NET_BIND_SERVICE`、`CAP_SYS_PTRACE`、`CAP_DAC_READ_SEARCH`，配置只读复制镜像至
      `/etc/sheath/config/`）；`service install/remove/start/stop/restart` 强制显式提权（`sudo`）。
-   - Windows：单二进制 `_service --manifest <path>` 托管，Session 0 独立控制台 + `CREATE_NEW_PROCESS_GROUP` + Job Object + `CTRL_BREAK_EVENT` 优雅退出；状态管道强制 `PipeOptions.FirstPipeInstance` 与最小 DACL（严禁 `WorldSid`）。
+   - Windows：由独立 Zig `0.17.1` 宿主 `sheath-host.exe --manifest <path>` 托管（`ReleaseSafe`），Session 0 私有控制台 + `CREATE_NEW_PROCESS_GROUP` + Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）+ `CTRL_BREAK_EVENT` 优雅退出与自定义控制码 `128` 强杀；`%ProgramData%\sheath\` 下锁定二进制、配置镜像与清单收紧至仅 `SYSTEM` / `Administrators` 可写（普通用户只读）；服务日志由宿主轮转写入 `%ProgramData%\sheath\state\sing-box.log`，CLI 通过纯 BCL 只读追踪（无命名管道 IPC）。
 
 ---
 
