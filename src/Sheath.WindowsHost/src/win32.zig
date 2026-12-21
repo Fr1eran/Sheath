@@ -38,7 +38,6 @@ pub const MOVEFILE_WRITE_THROUGH: DWORD = 0x0000_0008;
 // Handle / process / job / wait flags
 pub const HANDLE_FLAG_INHERIT: DWORD = 0x0000_0001;
 pub const STARTF_USESTDHANDLES: DWORD = 0x0000_0100;
-pub const CREATE_SUSPENDED: DWORD = 0x0000_0004;
 pub const CREATE_NEW_PROCESS_GROUP: DWORD = 0x0000_0200;
 pub const CTRL_BREAK_EVENT: DWORD = 1;
 pub const INFINITE: DWORD = 0xFFFF_FFFF;
@@ -280,7 +279,6 @@ pub extern "kernel32" fn CreateProcessW(
     lpProcessInformation: *PROCESS_INFORMATION,
 ) callconv(.winapi) BOOL;
 
-pub extern "kernel32" fn ResumeThread(hThread: HANDLE) callconv(.winapi) DWORD;
 pub extern "kernel32" fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *DWORD) callconv(.winapi) BOOL;
 pub extern "kernel32" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) callconv(.winapi) DWORD;
 pub extern "kernel32" fn WaitForMultipleObjects(

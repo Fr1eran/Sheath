@@ -306,10 +306,10 @@ fn runServiceBody(ctx: *HostContext) !ServiceOutcome {
     };
     var proc_info = win32.PROCESS_INFORMATION{};
 
-    // Start suspended so we bind to the Job Object before sing-box executes any instruction.
     // Do NOT pass CREATE_NO_WINDOW or DETACHED_PROCESS so sing-box shares our Session 0
     // private console and receives GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT).
-    const creation_flags = win32.CREATE_NEW_PROCESS_GROUP | win32.CREATE_SUSPENDED;
+    // Avoid CREATE_SUSPENDED + ResumeThread to prevent false-positive AV heuristics.
+    const creation_flags = win32.CREATE_NEW_PROCESS_GROUP;
     if (win32.CreateProcessW(
         app_path_w.ptr,
         cmd_line_w.ptr,
@@ -330,10 +330,9 @@ fn runServiceBody(ctx: *HostContext) !ServiceOutcome {
     }
 
     const child_process = proc_info.hProcess.?;
-    const child_thread = proc_info.hThread.?;
     const child_pid = proc_info.dwProcessId;
+    _ = win32.CloseHandle(proc_info.hThread.?);
     defer _ = win32.CloseHandle(child_process);
-    defer _ = win32.CloseHandle(child_thread);
 
     // Close parent's copies of inherited child handles immediately so pipe hits EOF when child exits.
     if (write_h) |wh| {
@@ -349,12 +348,6 @@ fn runServiceBody(ctx: *HostContext) !ServiceOutcome {
         rotator.writeHostMessage("failed to assign sing-box to Job Object (Win32 error {d})", .{win32.GetLastError()});
         _ = win32.TerminateProcess(child_process, 1);
         return error.AssignJobFailed;
-    }
-
-    if (win32.ResumeThread(child_thread) == std.math.maxInt(win32.DWORD)) {
-        rotator.writeHostMessage("failed to resume sing-box main thread (Win32 error {d})", .{win32.GetLastError()});
-        _ = win32.TerminateJobObject(job, 1);
-        return error.ResumeThreadFailed;
     }
 
     const pipe_thread = std.Thread.spawn(.{}, drainPipeThread, .{ read_h, &rotator }) catch |err| {
