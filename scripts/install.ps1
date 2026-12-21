@@ -94,7 +94,7 @@ function Add-ToUserPath([string]$TargetDir) {
     if (-not $exists) {
         $newUserPath = (@($entries) + @($normalizedTarget)) -join ';'
         [Environment]::SetEnvironmentVariable("Path", $newUserPath, [EnvironmentVariableTarget]::User)
-        Write-Output "Added '$normalizedTarget' to your user PATH."
+        Write-Host "Added '$normalizedTarget' to your user PATH."
     }
 
     $sessionEntries = @($env:Path -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
@@ -117,11 +117,11 @@ $installDir = if ([string]::IsNullOrWhiteSpace($Dir)) {
     $Dir.Trim().TrimEnd('\')
 }
 
-$tag = if ([string]::IsNullOrWhiteSpace($Version)) {
-    Write-Output "Resolving latest release for $Repo..."
-    Resolve-LatestTag -Repository $Repo
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    Write-Host "Resolving latest release for $Repo..."
+    $tag = Resolve-LatestTag -Repository $Repo
 } else {
-    $Version.Trim()
+    $tag = $Version.Trim()
 }
 
 $archiveName = "sheath-$tag-$rid.zip"
@@ -136,11 +136,11 @@ try {
     $checksumPath = Join-Path $tmpDir $checksumName
     $extractDir = Join-Path $tmpDir "extract"
 
-    Write-Output "Downloading $archiveName ($tag, $rid)..."
+    Write-Host "Downloading $archiveName ($tag, $rid)..."
     Invoke-WebRequest -Uri "$baseUrl/$archiveName" -OutFile $archivePath -UseBasicParsing
     Invoke-WebRequest -Uri "$baseUrl/$checksumName" -OutFile $checksumPath -UseBasicParsing
 
-    Write-Output "Verifying SHA-256 checksum..."
+    Write-Host "Verifying SHA-256 checksum..."
     Verify-Sha256 -ArchivePath $archivePath -ChecksumPath $checksumPath
 
     Expand-Archive -Path $archivePath -DestinationPath $extractDir -Force
@@ -168,8 +168,8 @@ try {
 
     Add-ToUserPath -TargetDir $installDir
 
-    Write-Output "Installed sheath $tag (sheath.exe + sheath-host.exe) to $installDir"
-    Write-Output "Open a new terminal (or run 'sheath --version' in this session) to start using Sheath."
+    Write-Host "Installed sheath $tag (sheath.exe + sheath-host.exe) to $installDir"
+    Write-Host "Open a new terminal (or run 'sheath --version' in this session) to start using Sheath."
 } finally {
     if (Test-Path -Path $tmpDir) {
         Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue

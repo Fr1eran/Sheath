@@ -87,7 +87,7 @@ function Remove-SheathService([string]$ExplicitDir) {
         Fail "Found installed Windows service 'sheath', but could not locate 'sheath.exe' to run 'sheath service remove -y'. Aborting to prevent orphaned SCM services and %ProgramData%\sheath files."
     }
 
-    Write-Output "Removing Windows system service 'sheath'..."
+    Write-Host "Removing Windows system service 'sheath'..."
     if (Test-IsAdministrator) {
         & $sheathBin service remove -y
         if ($LASTEXITCODE -ne 0) {
@@ -115,25 +115,31 @@ function Remove-Binaries([string]$ExplicitDir) {
         if ($found) { Split-Path -Parent $found } else { Join-Path $env:LOCALAPPDATA "Programs\sheath" }
     }
 
+    $defaultInstallDir = (Join-Path $env:LOCALAPPDATA "Programs\sheath").TrimEnd('\')
     $removedAny = $false
     foreach ($binName in @("sheath.exe", "sheath-host.exe")) {
         $binPath = Join-Path $installDir $binName
         if (Test-Path -Path $binPath -PathType Leaf) {
             Remove-Item -Path $binPath -Force
-            Write-Output "Removed binary: $binPath"
+            Write-Host "Removed binary: $binPath"
             $removedAny = $true
         }
     }
 
+    $dirRemoved = $false
     if ((Test-Path -Path $installDir -PathType Container) -and ((Get-ChildItem -Path $installDir -Force | Measure-Object).Count -eq 0)) {
         Remove-Item -Path $installDir -Force
-        Write-Output "Removed empty directory: $installDir"
+        Write-Host "Removed empty directory: $installDir"
+        $dirRemoved = $true
     }
 
-    Remove-FromUserPath -TargetDir $installDir
+    $isDefaultDir = $installDir.Equals($defaultInstallDir, [System.StringComparison]::OrdinalIgnoreCase)
+    if ($dirRemoved -or $isDefaultDir -or -not (Test-Path -Path $installDir -PathType Container)) {
+        Remove-FromUserPath -TargetDir $installDir
+    }
 
     if (-not $removedAny) {
-        Write-Output "No sheath binaries found in '$installDir'."
+        Write-Host "No sheath binaries found in '$installDir'."
     }
 }
 
@@ -154,36 +160,36 @@ function Invoke-DataPurge {
         foreach ($userDir in @($dataDir, $configDir)) {
             if (Test-Path -Path $userDir -PathType Container) {
                 Remove-Item -Path $userDir -Recurse -Force
-                Write-Output "Removed directory: $userDir"
+                Write-Host "Removed directory: $userDir"
             }
         }
 
         if (Test-Path -Path $programDataDir -PathType Container) {
-            Write-Output "Removing system directory ($programDataDir)..."
+            Write-Host "Removing system directory ($programDataDir)..."
             if (Test-IsAdministrator) {
                 Remove-Item -Path $programDataDir -Recurse -Force
-                Write-Output "Removed directory: $programDataDir"
+                Write-Host "Removed directory: $programDataDir"
             } elseif (Test-WindowsNativeSudo) {
-                & sudo powershell -NoProfile -Command "Remove-Item -Path '$programDataDir' -Recurse -Force"
+                & sudo powershell -NoProfile -Command "Remove-Item -LiteralPath '$programDataDir' -Recurse -Force"
                 if ($LASTEXITCODE -ne 0) {
                     Fail "Failed to remove '$programDataDir' via sudo."
                 }
-                Write-Output "Removed directory: $programDataDir"
+                Write-Host "Removed directory: $programDataDir"
             } else {
                 Fail "Administrator privileges are required to remove '$programDataDir'. Re-run with -Purge from an elevated PowerShell terminal."
             }
         }
     } else {
-        Write-Output "Preserved sheath data/config directories (pass -Purge to remove):"
-        if (Test-Path -Path $dataDir)        { Write-Output "  Data:   $dataDir" }
-        if (Test-Path -Path $configDir)      { Write-Output "  Config: $configDir" }
-        if (Test-Path -Path $programDataDir) { Write-Output "  System: $programDataDir" }
+        Write-Host "Preserved sheath data/config directories (pass -Purge to remove):"
+        if (Test-Path -Path $dataDir)        { Write-Host "  Data:   $dataDir" }
+        if (Test-Path -Path $configDir)      { Write-Host "  Config: $configDir" }
+        if (Test-Path -Path $programDataDir) { Write-Host "  System: $programDataDir" }
     }
 
-    Write-Output "User-managed sing-box configurations were not modified."
+    Write-Host "User-managed sing-box configurations were not modified."
 }
 
 Remove-SheathService -ExplicitDir $Dir
 Remove-Binaries -ExplicitDir $Dir
 Invoke-DataPurge
-Write-Output "Sheath uninstall complete."
+Write-Host "Sheath uninstall complete."
